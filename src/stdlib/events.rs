@@ -570,121 +570,7 @@ fn emit(recv: &Value, name: &str, args: &[Value]) -> Result<Value, String> {
     for f in to_call {
         invoke(&f, args.to_vec(), Some(recv.clone()))?;
     }
-    // Settle any `events.once(emitter, name)` promise waiters for this event.
-    resolve_waiters(recv, name, args);
     Ok(Value::Bool(had))
-}
-
-// ── `events.once` promise waiters ───────────────────────────────────────────
-//
-// `once(emitter, name)` returns a real Promise. We cannot register a Rust
-// closure as a JS listener (listeners must be callable Values), so instead a
-// pending promise is parked under the emitter's hidden `@@waiters` map keyed by
-// event name; `emit` (above) settles them. On `error`, waiters of every other
-// event reject with the error, mirroring Node's `once` semantics.
-
-/// Park `promise` to be resolved when `name` next fires on `recv`.
-fn add_waiter(recv: &Value, name: &str, promise: Value) {
-    with_host(|h| {
-        let map = match waiter_map(h, recv) {
-            Some(m) => m,
-            None => {
-                let m = h.new_object(IndexMap::new());
-                if let Some(JsObj::Object(p)) = h.get_mut(recv) {
-                    p.insert("@@waiters".into(), m.clone());
-                }
-                m
-            }
-        };
-        let existing = match h.get(&map) {
-            Some(JsObj::Object(p)) => p.get(name).cloned(),
-            _ => None,
-        };
-        let arr = match existing {
-            Some(a) if matches!(h.get(&a), Some(JsObj::Array(_))) => a,
-            _ => {
-                let a = h.new_array(Vec::new());
-                if let Some(JsObj::Object(p)) = h.get_mut(&map) {
-                    p.insert(name.to_string(), a.clone());
-                }
-                a
-            }
-        };
-        if let Some(JsObj::Array(items)) = h.get_mut(&arr) {
-            items.push(promise);
-        }
-    });
-}
-
-fn waiter_map(h: &crate::host::JsHost, recv: &Value) -> Option<Value> {
-    match h.get(recv) {
-        Some(JsObj::Object(p)) => p.get("@@waiters").cloned(),
-        _ => None,
-    }
-}
-
-/// Remove and return the promises parked on `name`.
-fn take_waiters(recv: &Value, name: &str) -> Vec<Value> {
-    with_host(|h| {
-        let Some(map) = waiter_map(h, recv) else {
-            return Vec::new();
-        };
-        let arr = match h.get_mut(&map) {
-            Some(JsObj::Object(p)) => p.shift_remove(name),
-            _ => None,
-        };
-        let Some(arr) = arr else { return Vec::new() };
-        match h.get(&arr) {
-            Some(JsObj::Array(items)) => items.clone(),
-            _ => Vec::new(),
-        }
-    })
-}
-
-/// Remove and return every parked promise except those on `keep`.
-fn take_waiters_except(recv: &Value, keep: &str) -> Vec<Value> {
-    with_host(|h| {
-        let Some(map) = waiter_map(h, recv) else {
-            return Vec::new();
-        };
-        let keys: Vec<String> = match h.get(&map) {
-            Some(JsObj::Object(p)) => p.keys().filter(|k| k.as_str() != keep).cloned().collect(),
-            _ => Vec::new(),
-        };
-        let mut out = Vec::new();
-        for k in keys {
-            let arr = match h.get_mut(&map) {
-                Some(JsObj::Object(p)) => p.shift_remove(&k),
-                _ => None,
-            };
-            if let Some(arr) = arr {
-                if let Some(JsObj::Array(items)) = h.get(&arr) {
-                    out.extend(items.iter().cloned());
-                }
-            }
-        }
-        out
-    })
-}
-
-fn resolve_waiters(recv: &Value, name: &str, args: &[Value]) {
-    let waiting = take_waiters(recv, name);
-    if !waiting.is_empty() {
-        let arr = with_host(|h| h.new_array(args.to_vec()));
-        for p in &waiting {
-            if let Some(id) = with_host(|h| h.promise_id(p)) {
-                crate::host::resolve_promise_val(id, arr.clone());
-            }
-        }
-    }
-    if name == "error" {
-        let err = args.first().cloned().unwrap_or(Value::Undef);
-        for p in take_waiters_except(recv, "error") {
-            if let Some(id) = with_host(|h| h.promise_id(&p)) {
-                crate::host::reject_promise_val(id, err.clone());
-            }
-        }
-    }
 }
 
 // ── static module functions (`require('events').once`, `.listenerCount`, …) ──
@@ -707,8 +593,7 @@ pub const STATIC_METHODS: &[&str] = &[
 pub fn static_call(method: &str, args: &[Value]) -> Option<Result<Value, String>> {
     let emitter = args.first().cloned().unwrap_or(Value::Undef);
     Some(match method {
-        "once" => Ok(once_static(emitter, &arg_str(args, 1))),
-        "on" => events_on(args),
+        "once" | "on" => events_async(method, args),
         "listenerCount" => Ok(Value::Float(
             listeners(&emitter, &arg_str(args, 1)).len() as f64
         )),
@@ -730,14 +615,6 @@ pub fn static_call(method: &str, args: &[Value]) -> Option<Result<Value, String>
         "init" => Ok(init_emitter(emitter)),
         _ => return None,
     })
-}
-
-/// `events.once(emitter, name)` → a Promise resolving with the event args (or
-/// rejecting with the error if `error` fires first).
-fn once_static(emitter: Value, name: &str) -> Value {
-    let p = with_host(|h| h.new_promise());
-    add_waiter(&emitter, name, p.clone());
-    p
 }
 
 /// `EventEmitter.init(emitter)` — ensure the hidden emitter maps exist on
@@ -778,21 +655,22 @@ fn add_abort_listener(args: &[Value]) -> Value {
     with_host(|h| h.new_object(IndexMap::new()))
 }
 
-/// `events.on(emitter, event[, options])` — the port in `events_on.js`,
-/// evaluated once.
-fn events_on(args: &[Value]) -> Result<Value, String> {
+/// `events.on` / `events.once` — the ports in `events_async.js`, evaluated once
+/// into a `{ on, once }` object.
+fn events_async(method: &str, args: &[Value]) -> Result<Value, String> {
     thread_local! {
-        static ON: std::cell::RefCell<Option<Value>> = const { std::cell::RefCell::new(None) };
+        static PORTS: std::cell::RefCell<Option<Value>> = const { std::cell::RefCell::new(None) };
     }
-    let on = match ON.with(|o| o.borrow().clone()) {
+    let ports = match PORTS.with(|o| o.borrow().clone()) {
         Some(f) => f,
         None => {
-            let factory = crate::eval_internal(include_str!("events_on.js"))?;
+            let factory = crate::eval_internal(include_str!("events_async.js"))?;
             let node_error = with_host(|h| h.alloc(JsObj::Builtin("util.@@nodeError".into())));
             let made = invoke(&factory, vec![node_error], None)?;
-            ON.with(|o| *o.borrow_mut() = Some(made.clone()));
+            PORTS.with(|o| *o.borrow_mut() = Some(made.clone()));
             made
         }
     };
-    invoke(&on, args.to_vec(), None)
+    let f = crate::builtins::get_property(&ports, method)?;
+    invoke(&f, args.to_vec(), None)
 }

@@ -1,9 +1,10 @@
-// `events.on(emitter, event[, options])`, ported from node's `lib/events.js`
-// (v26.12.1): an async iterator of the event's argument arrays, ending on
+// `events.on(emitter, event[, options])` and `events.once(emitter, name[,
+// options])`, ported from node's `lib/events.js` (v26.12.1; `once` re-checked
+// against v26.14.0). `on` is an async iterator of the event's argument arrays, ending on
 // `error` (which it rethrows once), on any of `options.close`, on `return()`,
 // or on `options.signal`. `highWaterMark`/`lowWaterMark` pause and resume an
 // emitter that has `pause`/`resume`. Evaluated once by `src/stdlib/events.rs`;
-// the file is a function of `nodeError` (`util.@@nodeError`) returning `on`.
+// the file is a function of `nodeError` (`util.@@nodeError`) returning `{ on, once }`.
 //
 // node's `FixedQueue` is an array here, and the abort listener is removed
 // directly rather than through `addAbortListener`'s disposable.
@@ -188,5 +189,53 @@ function on(emitter, event, options = {}) {
   }
 }
 
-return on;
+// `events.once(emitter, name[, options])`: a promise of the next `name` event's
+// argument array, rejected by an `error` event first (EventEmitters only) or by
+// `options.signal`. An async function, as in node, so the promise it returns
+// settles two ticks after the inner one. node also marks its listeners with
+// `kResistStopPropagation`; this EventTarget has no such flag.
+async function once(emitter, name, options = {}) {
+  validateObject(options, 'options');
+  const { signal } = options;
+  validateAbortSignal(signal, 'options.signal');
+  if (signal?.aborted)
+    throw new AbortError(undefined, { cause: signal.reason });
+  return new Promise((resolve, reject) => {
+    const errorListener = (err) => {
+      emitter.removeListener(name, resolver);
+      if (signal != null) {
+        eventTargetAgnosticRemoveListener(signal, 'abort', abortListener);
+      }
+      reject(err);
+    };
+    const resolver = (...args) => {
+      if (typeof emitter.removeListener === 'function') {
+        emitter.removeListener('error', errorListener);
+      }
+      if (signal != null) {
+        eventTargetAgnosticRemoveListener(signal, 'abort', abortListener);
+      }
+      resolve(args);
+    };
+
+    const opts = { __proto__: null, once: true };
+    eventTargetAgnosticAddListener(emitter, name, resolver, opts);
+    if (name !== 'error' && typeof emitter.once === 'function') {
+      // EventTarget does not have `error` event semantics like Node
+      // EventEmitters, we listen to `error` events only on EventEmitters.
+      emitter.once('error', errorListener);
+    }
+    function abortListener() {
+      eventTargetAgnosticRemoveListener(emitter, name, resolver);
+      eventTargetAgnosticRemoveListener(emitter, 'error', errorListener);
+      reject(new AbortError(undefined, { cause: signal?.reason }));
+    }
+    if (signal != null) {
+      eventTargetAgnosticAddListener(
+        signal, 'abort', abortListener, { __proto__: null, once: true });
+    }
+  });
+}
+
+return { on, once };
 })
