@@ -3521,11 +3521,12 @@ Each row is pinned by a test in `tests/` that fails without the fix.
 | `clearTimeout(setImmediate(f))`, `clearImmediate(setTimeout(f, 1))`, `clearTimeout(id)` of a timer never coerced to `id` (`each_clear_function_clears_only_its_own_kind`) | no effect — each clears only its own kind, and an id only once the `Timeout` has coerced to it | the timer was cancelled |
 | `tls.rootCertificates`, `tls.DEFAULT_MIN_VERSION`/`DEFAULT_MAX_VERSION`/`DEFAULT_CIPHERS`/`DEFAULT_ECDH_CURVE`/`CLIENT_RENEG_*`, `tls.getCACertificates()` (`tls_root_certificates_are_nodes_bundled_store`) | node's bundled PEMs (frozen; `src/stdlib/root_certs.pem` from `scripts/gen_root_certs.pl`); `'TLSv1.2'`, `'TLSv1.3'`, …; the bundled store | `undefined`; `[]` |
 
-## FIXED in round 27 — class heritage, verified against node v26.14.0
+## FIXED in round 27 — class heritage and `events.once`, verified against node v26.14.0
 
 Pinned by `parity-scripts/lang/48_class_heritage_link.js`,
-`parity-scripts/lang/49_class_extends_validation.js` and
-`parity-scripts/objects/39_instanceof_proxy_ctor.js`.
+`parity-scripts/lang/49_class_extends_validation.js`,
+`parity-scripts/objects/39_instanceof_proxy_ctor.js` and
+`parity-scripts/async/34_events_once.js`.
 
 | Case | node | was |
 |---|---|---|
@@ -3538,9 +3539,15 @@ Pinned by `parity-scripts/lang/48_class_heritage_link.js`,
 | `class K extends new Proxy(F, h)` | the `prototype` trap runs once | twice |
 | `x instanceof new Proxy(F, {})` | `F.prototype` (read through the trap) found on `x`'s chain | always `false` |
 | `Reflect.construct`/`extends` on a module class (`http.Server`, `net.Socket`) | a constructor | `TypeError: … is not a constructor` — `IsConstructor` refused every namespaced builtin |
+| `events.once(e, "go")`, then `e.emit("error", err)` (`parity-scripts/async/34_events_once.js`) | the promise rejects with `err` — `once` installs an `error` listener | `emit` threw `err` uncaught: the promise was parked in a hidden waiter map, so no listener existed |
+| `once(e, "x", { signal })`, `once(e, "x", 5)`, `once(eventTarget, "ping")`, `e.listenerCount("go")` while waiting | AbortError on abort (or up front); `ERR_INVALID_ARG_TYPE`; resolves `[Event]`; `1` (plus `1` on `error`) | options ignored; no EventTarget support; `0` |
+| `once(e, "z").then(f); e.emit("z")` against a microtask chain | `f` runs third — `once` is an async function returning a promise (port of node's `lib/events.js`) | first |
 
 Remaining: a native constructor's `prototype` is not modelled for every module
 class — `http.Server.prototype` reads `undefined` — so the
 `valid prototype property` check is applied only to script-made parents
 (function, class, bound function, proxy), and `Reflect.construct(http.Server, [])
 instanceof http.Server` is `false` where node says `true`.
+`events.once` omits node's `kResistStopPropagation` listener flag: this
+EventTarget has no such option, so an `abort` listener installed by `once` on a
+signal is skipped by a `stopImmediatePropagation()` call made before it.
