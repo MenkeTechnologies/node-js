@@ -3520,3 +3520,27 @@ Each row is pinned by a test in `tests/` that fails without the fix.
 | `new Blob(['ab', 'cd']).stream()` (`blob_stream_yields_one_chunk_per_part`) | a byte `ReadableStream` yielding `ab`, `cd` — one chunk per part (`createBlobReaderStream`, `blob_stream.js`) | `TypeError: Response.body streaming is not implemented on this build` |
 | `clearTimeout(setImmediate(f))`, `clearImmediate(setTimeout(f, 1))`, `clearTimeout(id)` of a timer never coerced to `id` (`each_clear_function_clears_only_its_own_kind`) | no effect — each clears only its own kind, and an id only once the `Timeout` has coerced to it | the timer was cancelled |
 | `tls.rootCertificates`, `tls.DEFAULT_MIN_VERSION`/`DEFAULT_MAX_VERSION`/`DEFAULT_CIPHERS`/`DEFAULT_ECDH_CURVE`/`CLIENT_RENEG_*`, `tls.getCACertificates()` (`tls_root_certificates_are_nodes_bundled_store`) | node's bundled PEMs (frozen; `src/stdlib/root_certs.pem` from `scripts/gen_root_certs.pl`); `'TLSv1.2'`, `'TLSv1.3'`, …; the bundled store | `undefined`; `[]` |
+
+## FIXED in round 27 — class heritage, verified against node v26.14.0
+
+Pinned by `parity-scripts/lang/48_class_heritage_link.js`,
+`parity-scripts/lang/49_class_extends_validation.js` and
+`parity-scripts/objects/39_instanceof_proxy_ctor.js`.
+
+| Case | node | was |
+|---|---|---|
+| `Object.setPrototypeOf(B, O)` on `class B extends A` | `getPrototypeOf(B) === O`; statics, static `super.x` and `super()` resolve through `O` (GetSuperConstructor reads the live `[[Prototype]]`) | the `extends` value frozen at definition answered all four |
+| `Object.setPrototypeOf(B.prototype, X)`, then `super.m()` in an instance method | `X.m` | `A.prototype.m` |
+| `super()` reaching a non-constructor (`extends null`, a re-parented class) | `TypeError: Super constructor null of B is not a constructor` (`#<Object>` for an object, `anonymous class` for a nameless class) | `super is not a constructor`, or — for a re-parented class — the old parent ran |
+| `class N extends null {}` | `getPrototypeOf(N) === Function.prototype`; `getPrototypeOf(N.prototype)` is `null` | `null`; `[Object: null prototype] {}` |
+| `class extends 1 {}`, `extends {}`, `extends (() => 1)`, `extends Math.max`, … | `TypeError: Class extends value 1 is not a constructor or null` | the class was built |
+| `class extends f.bind(null) {}`; `extends F` with `F.prototype = 3` | `TypeError: Class extends value does not have valid prototype property undefined` / `3` | the class was built |
+| `class K extends new Proxy(F, h)` | the `prototype` trap runs once | twice |
+| `x instanceof new Proxy(F, {})` | `F.prototype` (read through the trap) found on `x`'s chain | always `false` |
+| `Reflect.construct`/`extends` on a module class (`http.Server`, `net.Socket`) | a constructor | `TypeError: … is not a constructor` — `IsConstructor` refused every namespaced builtin |
+
+Remaining: a native constructor's `prototype` is not modelled for every module
+class — `http.Server.prototype` reads `undefined` — so the
+`valid prototype property` check is applied only to script-made parents
+(function, class, bound function, proxy), and `Reflect.construct(http.Server, [])
+instanceof http.Server` is `false` where node says `true`.
