@@ -61,6 +61,7 @@ pub fn install(vm: &mut VM) {
     vm.register_builtin(ops::DIV, b_div);
     vm.register_builtin(ops::POW, b_pow);
     vm.register_builtin(ops::MKCLASS, b_mkclass);
+    vm.register_builtin(ops::CLASS_HERITAGE, b_class_heritage);
     vm.register_builtin(ops::DEF_MEMBER, b_def_member);
     vm.register_builtin(ops::DEF_FIELD, b_def_field);
     vm.register_builtin(ops::SUPER_CALL, b_super_call);
@@ -368,6 +369,52 @@ fn b_mkclass(vm: &mut VM, argc: u8) -> Value {
     host::build_class(&name, parent, ctor, source_def)
 }
 
+/// ClassDefinitionEvaluation 15.7.14 step 8, run on the evaluated `extends`
+/// value before the class exists: `null` passes, anything that is not a
+/// constructor is refused, and so is a constructor whose `prototype` is
+/// neither an object nor `null` (a bound function has none). Messages are V8's
+/// `kExtendsValueNotConstructor` / `kPrototypeParentNotAnObject`.
+fn b_class_heritage(vm: &mut VM, _: u8) -> Value {
+    let parent = vm.pop();
+    if with_host(|h| h.is_null(&parent)) {
+        return parent;
+    }
+    if !host::is_constructor(&parent) {
+        return abort(
+            vm,
+            host::type_error(&format!(
+                "Class extends value {} is not a constructor or null",
+                no_side_effects_string(&parent)
+            )),
+        );
+    }
+    // A native constructor always has an object `prototype` in node, but not
+    // every one here models it yet (`http.Server.prototype` reads undefined),
+    // so only a script-made constructor — function, class, bound function,
+    // proxy — is held to the prototype check.
+    if matches!(
+        with_host(|h| h.get(&parent).cloned()),
+        Some(JsObj::Builtin(_))
+    ) {
+        return parent;
+    }
+    let proto = match get_property(&parent, "prototype") {
+        Ok(p) => p,
+        Err(e) => return abort(vm, e),
+    };
+    if !with_host(|h| h.is_null(&proto) || is_object_like(h, &proto)) {
+        return abort(
+            vm,
+            host::type_error(&format!(
+                "Class extends value does not have valid prototype property {}",
+                no_side_effects_string(&proto)
+            )),
+        );
+    }
+    with_host(|h| h.heritage_proto = Some((parent.clone(), proto)));
+    parent
+}
+
 fn b_def_member(vm: &mut VM, _: u8) -> Value {
     let func = vm.pop();
     let is_static = matches!(vm.pop(), Value::Bool(true));
@@ -424,7 +471,8 @@ fn super_call_with(vm: &mut VM, args: Vec<Value>) -> Value {
         None => return abort(vm, host::type_error("'super' keyword unexpected here")),
     };
     let nt = with_host(|h| h.current_new_target()).unwrap_or_else(|| this.clone());
-    let this = match host::super_construct(&parent, args, &this, &nt) {
+    let home = with_host(|h| h.super_home().0).unwrap_or(Value::Undef);
+    let this = match host::super_construct(&parent, args, &this, &nt, &home) {
         Err(e) => return abort(vm, e),
         // The parent returned an object of its own: 15.7.15 makes THAT the
         // instance, so `this` is rebound to it for the rest of the constructor
@@ -17614,8 +17662,11 @@ pub fn prototype_of(v: &Value) -> Value {
     // `Object.getPrototypeOf(B) === A` read false and any library walking the
     // constructor chain — rather than calling a static — saw a base class.
     // A base class keeps the default answer below (`Function.prototype`).
-    if let Some(JsObj::Class(c)) = with_host(|h| h.get(v).cloned()) {
-        if let Some(parent) = c.parent {
+    // `Object.setPrototypeOf(B, X)` replaces that link, and `extends null` /
+    // `setPrototypeOf(B, null)` differ: the first leaves `Function.prototype`
+    // (step 6.b), the second really is `null` (handled just below).
+    if matches!(with_host(|h| h.get(v).cloned()), Some(JsObj::Class(_))) {
+        if let Some(parent) = with_host(|h| h.class_ctor_parent(v)) {
             return parent;
         }
     }

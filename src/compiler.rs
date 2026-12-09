@@ -2668,7 +2668,10 @@ impl Compiler {
         // Push name, parent (or undefined), constructor (or undefined).
         self.name_const(b, &cname);
         match &node.parent {
-            Some(p) => self.compile_expr(b, p)?,
+            Some(p) => {
+                self.compile_expr(b, p)?;
+                b.emit(Op::CallBuiltin(ops::CLASS_HERITAGE, 1), 0);
+            }
             None => {
                 b.emit(Op::LoadUndef, 0);
             }

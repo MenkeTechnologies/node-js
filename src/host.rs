@@ -114,6 +114,7 @@ pub mod ops {
     pub const SUPER_SET: u16 = 89; // [name, value] -> value; `super.name = value` (setter on the parent chain, else a data write on `this`)
     pub const YIELD_DELEGATE: u16 = 90; // [v] -> sent; `yield*`'s suspension: a forced return/throw is recorded for DELEGATE_STEP instead of raised
     pub const DELEGATE_STEP: u16 = 91; // [iterator, sent] -> [iterator, step]; one step of `yield*` applying next / throw / return to the delegate
+    pub const CLASS_HERITAGE: u16 = 92; // [parent] -> parent; ClassDefinitionEvaluation 15.7.14 step 8: an `extends` value must be null or a constructor whose `prototype` is an object or null
     pub const MAP_ARGS: u16 = 80; // [names] -> undefined; alias a sloppy function's parameters (comma-joined) to its `arguments` object
     pub const WITH_PUSH: u16 = 81; // [obj] -> undefined; enter a `with` scope (ToObject; nullish throws)
     pub const WITH_GET: u16 = 82; // [name] -> value; like GETLOCAL, but a `with` object that has `name` answers first
@@ -1169,6 +1170,10 @@ pub struct JsHost {
     array_holes: HashMap<u32, rustc_hash::FxHashSet<usize>>,
     /// See `take_super_replacement`.
     super_replacement: Option<Value>,
+    /// `(parent, protoParent)` from the `CLASS_HERITAGE` check that runs just
+    /// before `MKCLASS`: the `prototype` Get 15.7.14 step 8 performed, handed
+    /// to `build_class` so it is not read (and a getter or proxy trap run) twice.
+    pub heritage_proto: Option<(Value, Value)>,
     /// Set by `run_class_ctor` for the one call that follows: the next user
     /// function activation is a derived constructor and starts `Pending`.
     derived_ctor_next: bool,
@@ -1554,6 +1559,7 @@ impl JsHost {
             array_holes: HashMap::new(),
             super_replacement: None,
             derived_ctor_next: false,
+            heritage_proto: None,
             delegate_resume: None,
             forced_strict: 0,
             module_scope: false,
@@ -1787,7 +1793,7 @@ impl JsHost {
                 return Some(v);
             }
             match self.get(&cur) {
-                Some(JsObj::Class(c)) => cur = c.parent.clone()?,
+                Some(JsObj::Class(_)) => cur = self.class_ctor_parent(&cur)?,
                 _ => return None,
             }
         }
@@ -1807,7 +1813,7 @@ impl JsHost {
         let mut cur = class_val.clone();
         loop {
             match self.get(&cur) {
-                Some(JsObj::Class(c)) => cur = c.parent.clone()?,
+                Some(JsObj::Class(_)) => cur = self.class_ctor_parent(&cur)?,
                 _ => return Some(cur),
             }
         }
@@ -3985,15 +3991,45 @@ impl JsHost {
         (f.home_class.clone(), f.home_static, f.home_object.clone())
     }
 
-    /// The `(parent_ctor, this_class_fields)` for a running constructor's
-    /// `super(...)`, derived from the frame's home class.
+    /// The `(super_constructor, this_class_fields)` for a running constructor's
+    /// `super(...)`, derived from the frame's home class. The first is `None`
+    /// for a BASE class (no heritage, so `super()` is a syntax-level misuse) and
+    /// otherwise GetSuperConstructor (15.7.15 / 13.3.7.2): the home class's
+    /// CURRENT `[[Prototype]]`, which `Object.setPrototypeOf` can have replaced
+    /// since the `extends` clause ran — `null` when there is none.
     pub fn super_context(&self) -> (Option<Value>, Vec<(String, Value, bool)>) {
-        match self.current_home_class() {
-            Some(cv) => match self.get(&cv) {
-                Some(JsObj::Class(c)) => (c.parent.clone(), c.fields.clone()),
-                _ => (None, Vec::new()),
-            },
-            None => (None, Vec::new()),
+        let Some(cv) = self.current_home_class() else {
+            return (None, Vec::new());
+        };
+        match self.get(&cv) {
+            Some(JsObj::Class(c)) => (
+                c.parent
+                    .as_ref()
+                    .map(|_| self.class_ctor_parent(&cv).unwrap_or_else(|| self.null())),
+                c.fields.clone(),
+            ),
+            _ => (None, Vec::new()),
+        }
+    }
+
+    /// A class constructor's own `[[Prototype]]` when it is not
+    /// `Function.prototype`: what `Object.setPrototypeOf(C, p)` last installed,
+    /// else the `extends` value (ClassDefinitionEvaluation 15.7.14 step 6 makes
+    /// the parent constructor the class's prototype). `None` for a class whose
+    /// `[[Prototype]]` is `Function.prototype` (a base class, or `extends null`)
+    /// or was set to `null`. Every walk up the constructor side — statics,
+    /// static accessors, `super(...)`, static `super.x` — goes through here so a
+    /// re-parented class is seen the same way by all of them.
+    pub fn class_ctor_parent(&self, class_val: &Value) -> Option<Value> {
+        if self.has_null_proto(class_val) {
+            return None;
+        }
+        if let Some(p) = self.proto_of(class_val) {
+            return Some(p);
+        }
+        match self.get(class_val) {
+            Some(JsObj::Class(c)) => c.parent.clone().filter(|p| !self.is_null(p)),
+            _ => None,
         }
     }
 
@@ -4011,20 +4047,20 @@ impl JsHost {
         if let Some(home) = self.frame().home_object.clone() {
             return Some(self.proto_of(&home).unwrap_or(Value::Undef));
         }
-        let parent = self
-            .current_home_class()
-            .and_then(|cv| match self.get(&cv) {
-                Some(JsObj::Class(c)) => c.parent.clone(),
-                _ => None,
-            })?;
-        Some(if self.frame().home_static {
-            parent
+        // GetSuperBase (9.1.1.3.5) reads the home object's CURRENT
+        // `[[Prototype]]`, so a class re-parented with `Object.setPrototypeOf`
+        // (on the constructor or on its `prototype`) resolves `super.x` against
+        // the new parent, not the `extends` value.
+        let cv = self.current_home_class()?;
+        let proto = match self.get(&cv) {
+            Some(JsObj::Class(c)) if c.parent.is_some() => c.proto.clone(),
+            _ => return None,
+        };
+        if self.frame().home_static {
+            self.class_ctor_parent(&cv)
         } else {
-            match self.get(&parent) {
-                Some(JsObj::Class(pc)) => pc.proto.clone(),
-                _ => self.fn_prop(&parent, "prototype").unwrap_or(Value::Undef),
-            }
-        })
+            Some(self.proto_of(&proto).unwrap_or(Value::Undef))
+        }
     }
 
     /// The accessor `super.name = v` finds: `Some(Some(setter))` runs,
@@ -9538,8 +9574,9 @@ pub fn construct_nt(ctor: &Value, args: Vec<Value>, new_target: Value) -> Result
 /// `IsConstructor` (7.2.4): whether `v` has a `[[Construct]]` slot. An arrow, a
 /// generator, an async function and a method are callable but not constructors;
 /// a bound function and a proxy follow their target. Builtins have no slot
-/// table here, so one counts when it is a bare capitalised global (`Map`,
-/// `Symbol`) and not a namespaced static (`Math.max`) or a lowercase function.
+/// table here, so one counts when its last name segment is capitalised: a global
+/// (`Map`, `Symbol`) or a module class (`http.Server`), not a namespaced static
+/// (`Math.max`) or a lowercase function.
 pub(crate) fn is_constructor(v: &Value) -> bool {
     match with_host(|h| h.get(v).cloned()) {
         Some(JsObj::Class(_)) => true,
@@ -9553,9 +9590,12 @@ pub(crate) fn is_constructor(v: &Value) -> bool {
                 })
         }
         Some(JsObj::BoundFunc { target, .. }) => is_constructor(&target),
-        Some(JsObj::Builtin(name)) => {
-            !name.contains('.') && name.chars().next().is_some_and(|c| c.is_ascii_uppercase())
-        }
+        // A module's class export (`http.Server`, `net.Socket`) is namespaced
+        // but capitalised; a namespaced static (`Math.max`, `Buffer.from`) is not.
+        Some(JsObj::Builtin(name)) => name
+            .rsplit('.')
+            .next()
+            .is_some_and(|last| last.chars().next().is_some_and(|c| c.is_ascii_uppercase())),
         // A proxy is a constructor exactly when its target is (10.5.14 step 8).
         Some(JsObj::Proxy { target, .. }) => is_constructor(&target),
         _ => false,
@@ -9621,7 +9661,7 @@ fn construct_class(
     // A `super()` deeper in may substitute the instance; the previous value is
     // restored so a `new` inside a constructor body cannot be mistaken for one.
     let saved = with_host(|h| h.swap_super_replacement(None));
-    let ran = run_class_ctor(&cv, &inst, args, &new_target);
+    let ran = run_class_ctor(class_val, &cv, &inst, args, &new_target);
     let substituted = with_host(|h| {
         let s = h.take_super_replacement();
         h.swap_super_replacement(saved);
@@ -9640,6 +9680,7 @@ fn construct_class(
 /// base class this is the whole init; for a derived class the constructor body
 /// reaches `super(...)` which recurses into the parent.
 fn run_class_ctor(
+    class_val: &Value,
     cv: &ClassVal,
     inst: &Value,
     args: Vec<Value>,
@@ -9665,10 +9706,14 @@ fn run_class_ctor(
         None => {
             // Default constructor: `constructor(...a){ super(...a); }` for a
             // derived class, empty for a base class.
-            if let Some(parent) = &cv.parent {
+            if cv.parent.is_some() {
                 // A base constructor's returned object becomes the instance, so
                 // the implicit `constructor(...a){ super(...a) }` hands it on.
-                if let Some(replacement) = super_construct(parent, args, inst, new_target)? {
+                let parent =
+                    with_host(|h| h.class_ctor_parent(class_val).unwrap_or_else(|| h.null()));
+                if let Some(replacement) =
+                    super_construct(&parent, args, inst, new_target, class_val)?
+                {
                     init_fields(cv, &replacement)?;
                     return Ok(Some(replacement));
                 }
@@ -9769,9 +9814,19 @@ pub fn super_construct(
     args: Vec<Value>,
     inst: &Value,
     new_target: &Value,
+    class_val: &Value,
 ) -> Result<Option<Value>, String> {
+    // SuperCall 13.3.7.1 step 4: a `[[Prototype]]` that is not a constructor
+    // is refused before it runs. A plain FUNCTION has to be
+    // asked (an arrow or method is callable but has no `[[Construct]]`); a
+    // null or ordinary-object parent falls to the last arm below.
+    if matches!(with_host(|h| h.get(parent).cloned()), Some(JsObj::Func(_)))
+        && !is_constructor(parent)
+    {
+        return Err(not_super_constructor(parent, class_val));
+    }
     match with_host(|h| h.get(parent).cloned()) {
-        Some(JsObj::Class(pcv)) => Ok(run_class_ctor(&pcv, inst, args, new_target)?
+        Some(JsObj::Class(pcv)) => Ok(run_class_ctor(parent, &pcv, inst, args, new_target)?
             .filter(|r| returns_object(r) && !with_host(|h| h.strict_eq(r, inst)))),
         Some(JsObj::Func(fv)) => {
             let r = run_user_func_nt(&fv, args, Some(inst.clone()), Some(new_target.clone()))?;
@@ -9808,15 +9863,55 @@ pub fn super_construct(
         // `[[Construct]]` on the proxy, so the `construct` trap runs (or forwards
         // to the target). node-js initializes an ALREADY-allocated `inst` rather
         // than adopting the constructor's return value, so what the proxy built
-        // is moved across — the same move the builtin arm makes.
-        Some(JsObj::Proxy { .. }) => {
+        // is moved across — the same move the builtin arm makes. A BOUND parent
+        // (`extends f.bind(null)`, or a class re-parented onto one) is
+        // `[[Construct]]` on the bound function the same way.
+        Some(JsObj::Proxy { .. }) | Some(JsObj::BoundFunc { .. }) => {
             let built = construct_nt(parent, args, new_target.clone())?;
             if !become_exotic(inst, &built) {
                 adopt_own_props(inst, &built);
             }
             Ok(None)
         }
-        _ => Err(type_error("super is not a constructor")),
+        _ => Err(not_super_constructor(parent, class_val)),
+    }
+}
+
+/// V8's `Runtime_ThrowNotSuperConstructor` wording: the parent is named by its
+/// function name (`null` when it has none or IS `null`), any other object by
+/// `NoSideEffectsToString`; a class with no name reads `anonymous class`.
+fn not_super_constructor(parent: &Value, class_val: &Value) -> String {
+    // The class's own name: `ClassVal.name` for a declaration, the `name`
+    // property NamedEvaluation gave an anonymous class expression
+    // (`const C = class extends null {}` reads `C`).
+    let class_name = match with_host(|h| h.get(class_val).cloned()) {
+        Some(JsObj::Class(c)) if !c.name.is_empty() => c.name,
+        _ => with_host(|h| h.fn_prop(class_val, "name").and_then(|n| h.as_str(&n)))
+            .unwrap_or_default(),
+    };
+    let super_name = if with_host(|h| h.is_null(parent)) {
+        String::new()
+    } else if with_host(|h| is_callable(h, parent)) {
+        crate::builtins::get_property(parent, "name")
+            .ok()
+            .and_then(|n| with_host(|h| h.as_str(&n)))
+            .unwrap_or_default()
+    } else {
+        crate::builtins::no_side_effects_string_pub(parent)
+    };
+    let super_name = if super_name.is_empty() {
+        "null"
+    } else {
+        super_name.as_str()
+    };
+    if class_name.is_empty() {
+        type_error(&format!(
+            "Super constructor {super_name} of anonymous class is not a constructor"
+        ))
+    } else {
+        type_error(&format!(
+            "Super constructor {super_name} of {class_name} is not a constructor"
+        ))
     }
 }
 
@@ -9898,10 +9993,20 @@ pub fn build_class(name: &str, parent: Value, ctor: Value, source_def: Option<us
     // `[[Prototype]]` is `Get(parent, "prototype")` — a read that runs the `get`
     // trap and so re-enters the host, which the borrow below cannot allow.
     // Without it the link fell back to `Object.prototype` and every inherited
-    // method went missing.
-    let proxy_parent_proto = (with_host(|h| h.kind_of(&parent)) == Some(ObjKind::Proxy))
-        .then(|| crate::builtins::get_property(&parent, "prototype").ok())
-        .flatten();
+    // method went missing. The `CLASS_HERITAGE` check already performed that
+    // Get for a script-made parent, so its result is reused rather than the
+    // trap or getter being run a second time.
+    let fetched = with_host(|h| {
+        h.heritage_proto
+            .take()
+            .filter(|(p, _)| h.strict_eq(p, &parent))
+            .map(|(_, proto)| proto)
+    });
+    let proxy_parent_proto = fetched.or_else(|| {
+        (with_host(|h| h.kind_of(&parent)) == Some(ObjKind::Proxy))
+            .then(|| crate::builtins::get_property(&parent, "prototype").ok())
+            .flatten()
+    });
     with_host(|h| {
         let parent_opt = if matches!(parent, Value::Undef) {
             None
@@ -9912,6 +10017,9 @@ pub fn build_class(name: &str, parent: Value, ctor: Value, source_def: Option<us
         // Object.prototype for a base class). Extending a builtin error links to
         // that error's prototype so `instanceof Error` holds for the subclass.
         let parent_proto = match &parent_opt {
+            // `class N extends null`: protoParent is null (15.7.14 step 6.b), so
+            // `N.prototype` inherits nothing — not even `Object.prototype`.
+            Some(p) if h.is_null(p) => h.null(),
             Some(_) if proxy_parent_proto.is_some() => {
                 proxy_parent_proto.clone().expect("checked is_some")
             }
@@ -10175,7 +10283,7 @@ pub fn ordinary_has_instance(
                 | Some(JsObj::Class(_))
                 | Some(JsObj::Builtin(_))
                 | Some(JsObj::BoundFunc { .. })
-        )
+        ) || (h.kind_of(ctor) == Some(ObjKind::Proxy) && is_callable(h, ctor))
     });
     if !ctor_callable && !validate_rhs {
         return Ok(false);
@@ -10194,6 +10302,33 @@ pub fn ordinary_has_instance(
     // A non-object left-hand side is never an instance — but only after the
     // right-hand side has been validated above.
     if !matches!(obj, Value::Obj(_)) {
+        return Ok(false);
+    }
+    // A callable PROXY right-hand side: step 4 reads `Get(C, "prototype")`
+    // through the handler, then walks O's `[[GetPrototypeOf]]` chain. None of
+    // the structural arms below know a proxy, so `x instanceof new Proxy(F, {})`
+    // was always false.
+    if with_host(|h| h.kind_of(ctor)) == Some(ObjKind::Proxy) {
+        let target = crate::builtins::get_property(ctor, "prototype")?;
+        if with_host(|h| is_primitive(h, &target)) {
+            let shown = with_host(|h| h.str_of(&target));
+            return Err(type_error(&format!(
+                "Function has non-object prototype '{shown}' in instanceof check"
+            )));
+        }
+        let mut cur = obj.clone();
+        for _ in 0..10_000 {
+            cur = match crate::proxy::get_prototype_of(&cur)? {
+                Some(p) => p,
+                None => crate::builtins::prototype_of(&cur),
+            };
+            if matches!(cur, Value::Undef) || with_host(|h| h.is_null(&cur)) {
+                return Ok(false);
+            }
+            if with_host(|h| h.strict_eq(&cur, &target)) {
+                return Ok(true);
+            }
+        }
         return Ok(false);
     }
     // A Proxy shares no heap variant with its target, so the structural arms
@@ -11493,8 +11628,8 @@ pub fn lookup_accessor(
     // The caller invokes the getter with the class it was READ off as `this`,
     // so a getter reading `this.x` sees the subclass, per 10.2.4.
     let mut cls = recv.clone();
-    while let Some(JsObj::Class(c)) = h.get(&cls) {
-        let Some(parent) = c.parent.clone() else {
+    while let Some(JsObj::Class(_)) = h.get(&cls) {
+        let Some(parent) = h.class_ctor_parent(&cls) else {
             break;
         };
         if let Some(a) = h.own_accessor(&parent, key) {
