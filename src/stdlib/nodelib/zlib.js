@@ -21,6 +21,8 @@
 
 'use strict';
 
+// node-js: the experimental ZIP archive exports (`internal/zip`) are left out.
+
 const {
   ArrayBuffer,
   MathMax,
@@ -32,10 +34,8 @@ const {
   ObjectFreeze,
   ObjectKeys,
   ObjectSetPrototypeOf,
-  ReflectApply,
   SafeMap,
   Symbol,
-  SymbolHasInstance,
   Uint32Array,
   Uint8Array,
 } = primordials;
@@ -55,7 +55,6 @@ const { Transform, finished } = require('stream');
 const {
   assignFunctionName,
   deprecateInstantiation,
-  emitExperimentalWarning,
 } = require('internal/util');
 const {
   isArrayBufferView,
@@ -78,16 +77,6 @@ const {
   validateFiniteNumber,
 } = require('internal/validators');
 const { FastBuffer } = require('internal/buffer');
-const {
-  ZipEntry,
-  ZipFile,
-  ZipBuffer,
-  createZipArchive,
-  createZipArchiveSync,
-  zipFiles,
-  getMaxZipContentSize,
-  setMaxZipContentSize,
-} = require('internal/zip');
 
 const kFlushFlag = Symbol('kFlushFlag');
 const kError = Symbol('kError');
@@ -1251,62 +1240,6 @@ function createProperty(ctor) {
   };
 }
 
-// ZIP archive support is experimental. The warning fires when the API is
-// *used*, not when node:zlib is imported: the ESM facade reads every export to
-// build its bindings (see BuiltinModule.syncExports), so warning on property
-// access would fire on a bare `import 'node:zlib'`. Each public class is a thin
-// subclass whose factory methods (and, for ZipBuffer, its constructor) warn;
-// each function is a warn-on-call wrapper. A `[Symbol.hasInstance]` override
-// keeps `instanceof` matching instances produced by the internal (unwrapped)
-// implementation. The rest of node:zlib is stable and never warns.
-function emitZipExperimentalWarning() {
-  emitExperimentalWarning('The zlib ZIP archive API');
-}
-
-function experimentalZipFunction(fn, thisArg) {
-  return function(...args) {
-    emitZipExperimentalWarning();
-    return ReflectApply(fn, thisArg, args);
-  };
-}
-
-function experimentalZipProperty(value) {
-  return { __proto__: null, configurable: true, enumerable: true, value };
-}
-
-// Thin subclasses that gate *use* of the experimental ZIP API behind the
-// warning while leaving `instanceof` (and the public class name) intact.
-class ExperimentalZipEntry extends ZipEntry {
-  static [SymbolHasInstance](instance) { return instance instanceof ZipEntry; }
-}
-
-class ExperimentalZipFile extends ZipFile {
-  static [SymbolHasInstance](instance) { return instance instanceof ZipFile; }
-}
-
-class ExperimentalZipBuffer extends ZipBuffer {
-  static [SymbolHasInstance](instance) { return instance instanceof ZipBuffer; }
-  constructor(buffer) { emitZipExperimentalWarning(); super(buffer); }
-}
-
-// Shadow each public factory with a warn-on-call wrapper, and restore the
-// public class name that subclassing changed.
-for (const { 0: Wrapper, 1: Raw, 2: factories } of [
-  [ExperimentalZipEntry, ZipEntry, ['read', 'create', 'createSync', 'createStream', 'createSymlink']],
-  [ExperimentalZipFile, ZipFile, ['open', 'openSync']],
-  [ExperimentalZipBuffer, ZipBuffer, []],
-]) {
-  for (const name of factories) {
-    ObjectDefineProperty(Wrapper, name, {
-      __proto__: null,
-      configurable: true,
-      writable: true,
-      value: experimentalZipFunction(Raw[name], Raw),
-    });
-  }
-  ObjectDefineProperty(Wrapper, 'name', { __proto__: null, value: Raw.name });
-}
-
 function crc32(data, value = 0) {
   if (typeof data !== 'string' && !isArrayBufferView(data)) {
     throw new ERR_INVALID_ARG_TYPE('data', ['Buffer', 'TypedArray', 'DataView', 'string'], data);
@@ -1404,16 +1337,6 @@ ObjectDefineProperties(module.exports, {
     writable: false,
     value: ObjectFreeze(codes),
   },
-
-  // ZIP archive support (experimental).
-  ZipEntry: experimentalZipProperty(ExperimentalZipEntry),
-  ZipFile: experimentalZipProperty(ExperimentalZipFile),
-  ZipBuffer: experimentalZipProperty(ExperimentalZipBuffer),
-  createZipArchive: experimentalZipProperty(experimentalZipFunction(createZipArchive)),
-  createZipArchiveSync: experimentalZipProperty(experimentalZipFunction(createZipArchiveSync)),
-  zipFiles: experimentalZipProperty(experimentalZipFunction(zipFiles)),
-  getMaxZipContentSize: experimentalZipProperty(experimentalZipFunction(getMaxZipContentSize)),
-  setMaxZipContentSize: experimentalZipProperty(experimentalZipFunction(setMaxZipContentSize)),
 });
 
 // These should be considered deprecated

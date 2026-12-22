@@ -22,7 +22,7 @@
 // * `nodeError`    — `util.@@nodeError`, node's coded errors.
 // * `publicRequire`— this runtime's native core modules.
 // * `webInternal`  — an `internal/webstreams/*` module of the web-streams port.
-// * `bindings`     — native handles (`zlib`).
+// * `bindings`     — native bindings by name (`zlib_codec`, `event_loop`).
 (function (global, compile, nodeError, publicRequire, webInternal, bindings) {
 'use strict';
 
@@ -136,13 +136,14 @@ function requireBuiltin(id) {
 // the public modules expose; the handles come from the host.
 const bindingLoaders = {
   __proto__: null,
+  zlib: () => requireBuiltin('internal_binding/zlib'),
   constants() {
     const os = publicRequire('os').constants;
     return {
       __proto__: null,
       os,
       fs: publicRequire('fs').constants,
-      zlib: publicRequire('zlib').constants,
+      zlib: internalBinding('zlib').constants,
     };
   },
 };
@@ -150,9 +151,9 @@ const loadedBindings = { __proto__: null };
 
 function internalBinding(name) {
   if (name in loadedBindings) return loadedBindings[name];
-  const load = bindingLoaders[name] ?? bindings[name];
-  if (load === undefined) throw new Error(`No such binding: ${name}`);
-  return loadedBindings[name] = load();
+  const binding = bindings[name] ?? bindingLoaders[name]?.();
+  if (binding === undefined) throw new Error(`No such binding: ${name}`);
+  return loadedBindings[name] = binding;
 }
 
 // ── internal/errors ─────────────────────────────────────────────────────────
@@ -317,6 +318,10 @@ codes.ERR_OUT_OF_RANGE = function NodeError(name, range, input) {
          `The value of "${name}" is out of range. It must be ${range}. Received ${
            typeof input === 'bigint' ? `${input}n` : publicRequire('util').inspect(input)}`);
 };
+
+// The class node throws from inside `hideStackFrames`: the same error, minus the
+// frames of the validator itself, which never show here.
+for (const code in codes) codes[code].HideStackFramesError = codes[code];
 
 class AbortError extends Error {
   constructor(message = 'The operation was aborted', options = undefined) {

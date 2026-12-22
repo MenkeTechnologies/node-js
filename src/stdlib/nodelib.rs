@@ -116,12 +116,22 @@ const FILES: &[(&str, &str)] = &[
         "stream/promises",
         include_str!("nodelib/stream/promises.js"),
     ),
+    (
+        "internal_binding/zlib",
+        include_str!("nodelib/internal_binding/zlib.js"),
+    ),
     ("zlib", include_str!("nodelib/zlib.js")),
 ];
 
 /// The public core modules served from here: `require(id)` is the file's
 /// `module.exports`, not a native namespace.
-const PUBLIC: &[&str] = &["stream", "stream/consumers", "stream/promises"];
+const PUBLIC: &[&str] = &["stream", "stream/consumers", "stream/promises", "zlib"];
+
+/// The native bindings `internalBinding` finds here, each a namespace.
+const BINDINGS: &[&str] = &["event_loop", "zlib_codec"];
+
+/// Members of the `event_loop` binding.
+pub const EVENT_LOOP: &[&str] = &["queueIo"];
 
 thread_local! {
     static REQUIRE: RefCell<Option<Value>> = const { RefCell::new(None) };
@@ -154,7 +164,11 @@ pub fn require(id: &str) -> Result<Value, String> {
                     };
                     args.push(h.alloc(JsObj::Builtin(name)));
                 }
-                args.push(h.new_object(IndexMap::new()));
+                let bindings = BINDINGS
+                    .iter()
+                    .map(|b| (b.to_string(), h.alloc(JsObj::Builtin(b.to_string()))))
+                    .collect::<IndexMap<_, _>>();
+                args.push(h.new_object(bindings));
                 args
             });
             let f = invoke(&factory, args, None)?;
@@ -220,6 +234,19 @@ pub fn call(method: &str, args: &[Value]) -> Option<Result<Value, String>> {
         "@@webInternal" => super::stream_web::internal_module(&id),
         _ => return None,
     })
+}
+
+pub fn event_loop_call(method: &str, args: &[Value]) -> Option<Result<Value, String>> {
+    match method {
+        // Deliver as a finished thread-pool request: in the poll phase, with a
+        // microtask checkpoint after it.
+        "queueIo" => {
+            let cb = args.first().cloned()?;
+            with_host(|h| h.queue_io_callback(cb, Vec::new()));
+            Some(Ok(Value::Undef))
+        }
+        _ => None,
+    }
 }
 
 /// The file `id` in node's builtin wrapper (`BuiltinLoader::LookupAndCompile`'s
