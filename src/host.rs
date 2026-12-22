@@ -2102,6 +2102,16 @@ impl JsHost {
         }
     }
 
+    /// The label `util.inspect` shows in place of an own accessor's value.
+    fn accessor_label(&self, owner: &Value, key: &str) -> Option<&'static str> {
+        match self.own_accessor(owner, key)? {
+            (Some(_), Some(_)) => Some("Getter/Setter"),
+            (Some(_), None) => Some("Getter"),
+            (None, Some(_)) => Some("Setter"),
+            (None, None) => None,
+        }
+    }
+
     /// The own accessor-property keys of `owner`, in installation order.
     pub fn own_accessor_keys(&self, owner: &Value) -> Vec<String> {
         match owner {
@@ -5450,7 +5460,7 @@ impl JsHost {
         if extras.is_empty() {
             return Some(head);
         }
-        Some(self.render_object(&extras, &format!("{head} "), indent, st))
+        Some(self.render_based(&extras, &head, indent, st))
     }
 
     /// The `key: value` parts for own properties a script attached to an exotic
@@ -5638,7 +5648,7 @@ impl JsHost {
                     if indent as i64 > inspect_indent_limit() {
                         return "[RegExp]".into();
                     }
-                    self.render_object(&inner, &format!("{body} "), indent, st)
+                    self.render_based(&inner, &body, indent, st)
                 }
                 // `util.inspect` on node v26.7.0 renders a proxy as
                 // `Proxy(<target>)` — the target's own rendering, wrapped. It
@@ -6011,7 +6021,7 @@ impl JsHost {
                     if inner.is_empty() {
                         return base;
                     }
-                    self.render_object(&inner, &format!("{base} "), indent, st)
+                    self.render_based(&inner, &base, indent, st)
                 }
                 // A `Buffer` renders as `<Buffer 01 02 03>` — hex bytes, capped
                 // at 50 with a `... N more byte(s)` tail, exactly as
@@ -6180,12 +6190,7 @@ impl JsHost {
                             Some(real) if is_symbol_key(real) => None,
                             Some(real) => {
                                 let attrs = self.prop_attrs(v, real);
-                                let label = match self.own_accessor(v, real)? {
-                                    (Some(_), Some(_)) => "Getter/Setter",
-                                    (Some(_), None) => "Getter",
-                                    (None, Some(_)) => "Setter",
-                                    (None, None) => return None,
-                                };
+                                let label = self.accessor_label(v, real)?;
                                 // Under `getters`, the value the pre-pass read.
                                 let read = getter_render(v, real);
                                 attrs
@@ -6222,12 +6227,7 @@ impl JsHost {
                             if !self.prop_attrs(v, real).enumerable {
                                 return None;
                             }
-                            let label = match self.own_accessor(v, real)? {
-                                (Some(_), Some(_)) => "Getter/Setter",
-                                (Some(_), None) => "Getter",
-                                (None, Some(_)) => "Setter",
-                                (None, None) => return None,
-                            };
+                            let label = self.accessor_label(v, real)?;
                             return Some((
                                 self.inspect(&sym),
                                 Err((label, getter_render(v, real))),
@@ -6477,11 +6477,7 @@ impl JsHost {
                 Some(JsObj::BoundMethod { name, .. }) => format!("[Function: {name}]"),
                 Some(JsObj::BoundFunc { target, .. }) => {
                     let n = self.callable_name(target);
-                    if n.is_empty() {
-                        "[Function: bound ]".into()
-                    } else {
-                        format!("[Function: bound {n}]")
-                    }
+                    self.with_callable_props(v, format!("[Function: bound {n}]"), indent, st)
                 }
                 _ => "undefined".into(),
             },
@@ -6525,7 +6521,7 @@ impl JsHost {
         if inner.is_empty() {
             return base;
         }
-        self.render_object(&inner, &format!("{base} "), indent, st)
+        self.render_based(&inner, &base, indent, st)
     }
 
     /// Append a callable's own enumerable properties to its `[Function: f]` /
@@ -6538,31 +6534,31 @@ impl JsHost {
         indent: usize,
         st: &mut InspectCycles,
     ) -> String {
-        let mut inner: Vec<String> = self
+        let symbols = self.fn_prop_keys(v).into_iter().filter_map(|k| {
+            // An accessor holds its place in the order under a marker.
+            let real = k.strip_prefix(ORD_MARKER).unwrap_or(&k);
+            (is_symbol_key(real) && self.prop_attrs(v, real).enumerable).then(|| real.to_string())
+        });
+        let keys: Vec<(String, String)> = self
             .own_enum_key_names(v)
             .into_iter()
-            .map(|k| {
-                let val = self.fn_prop(v, &k).unwrap_or(Value::Undef);
-                format!(
-                    "{}: {}",
-                    fmt_key(&k),
-                    self.inspect_lvl(&val, indent + 2, st)
-                )
+            .map(|k| (fmt_key(&k), k))
+            .chain(symbols.filter_map(|k| Some((self.inspect(&self.symbol_of_key(&k)?), k))))
+            .collect();
+        let inner: Vec<String> = keys
+            .into_iter()
+            .map(|(shown, k)| match self.accessor_label(v, &k) {
+                Some(label) => format!("{shown}: [{label}]"),
+                None => {
+                    let val = self.fn_prop(v, &k).unwrap_or(Value::Undef);
+                    format!("{shown}: {}", self.inspect_lvl(&val, indent + 2, st))
+                }
             })
             .collect();
-        for (k, val) in self.own_symbol_entries(v) {
-            if let Some(sym) = self.symbol_of_key(&k) {
-                inner.push(format!(
-                    "{}: {}",
-                    self.inspect(&sym),
-                    self.inspect_lvl(&val, indent + 2, st)
-                ));
-            }
-        }
         if inner.is_empty() {
             return base;
         }
-        self.render_object(&inner, &format!("{base} "), indent, st)
+        self.render_based(&inner, &base, indent, st)
     }
 
     /// Render a non-empty array's already-formatted element strings, applying
@@ -6736,6 +6732,37 @@ impl JsHost {
         // For a tagged object Node folds the tag into `braces[0]` (e.g.
         // `"Point {"`, `"[Object: null prototype] {"`), so its length is the
         // prefix (which carries the trailing space) plus the `{`.
+        self.render_braced(output, prefix, prefix.chars().count(), indent, st)
+    }
+
+    /// [`Self::render_object`] for a value whose own rendering leads the braces
+    /// (`[Function: f] { a: 1 }`, a boxed primitive, a Date, a RegExp). Node
+    /// keeps that text in `base`, whose joining space the width does not count.
+    fn render_based(
+        &self,
+        output: &[String],
+        base: &str,
+        indent: usize,
+        st: &InspectCycles,
+    ) -> String {
+        self.render_braced(
+            output,
+            &format!("{base} "),
+            base.chars().count(),
+            indent,
+            st,
+        )
+    }
+
+    /// The layout decision itself; `lead` is the width charged for `prefix`.
+    fn render_braced(
+        &self,
+        output: &[String],
+        prefix: &str,
+        lead: usize,
+        indent: usize,
+        st: &InspectCycles,
+    ) -> String {
         // `sorted: true` orders the RENDERED entries, not the keys. Node sorts
         // the finished `key: value` strings (`output.sort()` in `formatRaw` for
         // the object shape), which is observably different from sorting keys
@@ -6752,8 +6779,7 @@ impl JsHost {
         } else {
             output
         };
-        let braces0 = prefix.chars().count() + 1;
-        let start = output.len() + indent + braces0 + 10;
+        let start = output.len() + indent + lead + 1 + 10;
         if self.may_compact(indent, st) && is_below_break_length(output, start) {
             return format!("{prefix}{{ {} }}", output.join(", "));
         }
