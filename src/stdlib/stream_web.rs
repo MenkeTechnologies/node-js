@@ -118,3 +118,11 @@ pub fn readable_stream_cancel(args: &[Value]) -> Result<Value, String> {
     let f = internal("readableStreamCancel")?;
     invoke(&f, args.to_vec(), None)
 }
+
+/// `require('internal/webstreams/…')` for the embedded library files: one of
+/// the port's own modules.
+pub fn internal_module(id: &str) -> Result<Value, String> {
+    let require = internal("require")?;
+    let id = with_host(|h| h.new_str(id));
+    invoke(&require, vec![id], None)
+}

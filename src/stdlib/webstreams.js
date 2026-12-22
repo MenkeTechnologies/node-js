@@ -7943,5 +7943,6 @@ return {
   isReadableStream: readable.isReadableStream,
   isWritableStream: writable.isWritableStream,
   readableStreamCancel: readable.readableStreamCancel,
+  require: requireInternal,
 };
 })

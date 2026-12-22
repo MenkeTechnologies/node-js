@@ -143,6 +143,16 @@ pub fn instance_call(recv: &Value, method: &str, args: Vec<Value>) -> Result<Val
             // listener's place, so `rawListeners` sees the wrapper.
             if once {
                 f = once_wrap(recv, &event, &f)?;
+                // Node registers the wrapper with `this.on(…)`, so a subclass's
+                // `on` (a `Readable`'s, which starts the flow for `'data'`)
+                // sees a `once` too.
+                let add = if prepend { "prependListener" } else { "on" };
+                if let Some(user) = with_host(|h| crate::host::lookup_chain(h, recv, add)) {
+                    if with_host(|h| h.kind_of(&user)) == Some(crate::host::ObjKind::Func) {
+                        crate::host::invoke(&user, vec![event, f], Some(recv.clone()))?;
+                        return Ok(recv.clone());
+                    }
+                }
             }
             // `newListener` fires BEFORE the listener is added, so a handler for
             // it sees the emitter without the new listener and can add its own

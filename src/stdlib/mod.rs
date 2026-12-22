@@ -43,6 +43,7 @@ pub mod https;
 pub mod iterator;
 pub mod net;
 pub mod node_module;
+pub mod nodelib;
 pub mod os;
 pub mod path;
 pub mod perf_hooks;
@@ -51,9 +52,6 @@ pub mod punycode;
 pub mod querystring;
 pub mod readline;
 pub mod repl;
-pub mod stream;
-pub mod stream_consumers;
-pub mod stream_promises;
 pub mod stream_web;
 pub mod string_decoder;
 pub mod timers;
@@ -89,8 +87,8 @@ pub fn is_unimplemented(ns: &str) -> bool {
 /// methods. `require('constants')` is the only one: every member is a number,
 /// so it is built as a real object instead of a `Builtin` handle, whose members
 /// are dispatchable methods by construction.
-pub fn data_module(spec: &str) -> Option<Value> {
-    match spec.strip_prefix("node:").unwrap_or(spec) {
+fn data_module(id: &str) -> Option<Value> {
+    match id {
         "constants" => {
             cached_module_value("@constants", || Some(constants::object(&constants::flat())))
         }
@@ -98,10 +96,25 @@ pub fn data_module(spec: &str) -> Option<Value> {
     }
 }
 
-/// Whether `spec` names a core module of any kind — a method namespace or a
-/// data module. This is what `require.resolve` answers with the bare specifier.
+/// `require(spec)` for a core module, or `None` when `spec` names none: node's
+/// own JavaScript where this runtime runs it (`nodelib`), a data object, or the
+/// native namespace.
+pub fn core_module(spec: &str) -> Option<Result<Value, String>> {
+    let id = spec.strip_prefix("node:").unwrap_or(spec);
+    if nodelib::is_public(id) {
+        return Some(nodelib::require(id));
+    }
+    data_module(id)
+        .or_else(|| resolve(id).map(|ns| with_host(|h| h.alloc(JsObj::Builtin(ns.to_string())))))
+        .map(Ok)
+}
+
+/// Whether `spec` names a core module of any kind: a method namespace, a data
+/// module or one of node's own files (`nodelib`). This is what
+/// `require.resolve` answers with the bare specifier.
 pub fn is_core(spec: &str) -> bool {
-    resolve(spec).is_some() || matches!(spec.strip_prefix("node:").unwrap_or(spec), "constants")
+    let id = spec.strip_prefix("node:").unwrap_or(spec);
+    resolve(id).is_some() || nodelib::is_public(id) || id == "constants"
 }
 
 pub fn resolve(spec: &str) -> Option<&'static str> {
@@ -117,12 +130,6 @@ pub fn resolve(spec: &str) -> Option<&'static str> {
         "process" => Some("process"),
         "net" => Some("net"),
         "http" => Some("http"),
-        // `require('stream')` IS the `Stream` constructor — `stream.Stream ===
-        // stream`, and libraries still subclass it the ES5 way with
-        // `Stream.call(this)` + `Object.create(Stream.prototype)`. It used to
-        // resolve to a plain namespace, so `typeof` was `object`, `.prototype`
-        // was `undefined`, and that subclassing pattern threw.
-        "stream" => Some("Stream"),
         "tty" => Some("tty"),
         // The `events` module's export IS the EventEmitter constructor, so
         // `require('events')` yields the ctor namespace directly.
@@ -168,8 +175,6 @@ pub fn resolve(spec: &str) -> Option<&'static str> {
         "http2" => Some("http2"),
         "trace_events" => Some("trace_events"),
         "module" => Some("module"),
-        "stream/consumers" => Some("stream/consumers"),
-        "stream/promises" => Some("stream/promises"),
         "stream/web" => Some("stream/web"),
         other => UNIMPLEMENTED_MODULES.iter().copied().find(|&m| m == other),
     }
@@ -214,8 +219,6 @@ pub fn namespace_methods(ns: &str) -> &'static [&'static str] {
         "url" => url::MODULE_METHODS,
         "net" => net::MODULE_METHODS,
         "http" => http::MODULE_METHODS,
-        "stream" | "Stream" => stream::METHODS,
-        n if stream::is_class(n) => stream::STATIC_METHODS,
         "worker_threads" => worker_threads::METHODS,
         "zlib" => zlib::MODULE_METHODS,
         "querystring" => querystring::METHODS,
@@ -251,8 +254,7 @@ pub fn namespace_methods(ns: &str) -> &'static [&'static str] {
         "trace_events" => trace_events::METHODS,
         "module" => node_module::METHODS,
         "Module" => node_module::MODULE_STATIC_METHODS,
-        "stream/consumers" => stream_consumers::METHODS,
-        "stream/promises" => stream_promises::METHODS,
+        "nodelib" => nodelib::METHODS,
         _ => &[],
     }
 }
@@ -263,7 +265,6 @@ pub fn namespace_methods(ns: &str) -> &'static [&'static str] {
 pub fn namespace_ctors(ns: &str) -> &'static [&'static str] {
     match ns {
         "buffer" => &["Buffer", "Blob", "File"],
-        "stream" | "Stream" => stream::CLASSES,
         "url" => &["URL", "URLSearchParams"],
         "EventEmitter" => &["EventEmitter"],
         "async_hooks" => &["AsyncLocalStorage", "AsyncResource"],
@@ -304,7 +305,7 @@ pub fn namespace_statics_enumerable(ns: &str) -> bool {
 /// read resolves through [`constant`] before any method thunk is considered.
 pub fn namespace_values(ns: &str) -> &'static [&'static str] {
     match ns {
-        "timers" | "readline" | "stream" | "Stream" => &["promises"],
+        "timers" | "readline" => &["promises"],
         "dns" => dns::VALUE_KEYS,
         "assert" => &["strict"],
         "EventEmitter" => &[
@@ -423,7 +424,6 @@ pub fn call(name: &str, args: &[Value]) -> Option<Result<Value, String>> {
         "url" => url::call(m, args)?,
         "net" => net::call(m, args)?,
         "http" => http::call(m, args)?,
-        "stream" | "Stream" => stream::call(m, args)?,
         "worker_threads" => worker_threads::call(m, args)?,
         "zlib" => zlib::call(m, args)?,
         "querystring" => querystring::call(m, args)?,
@@ -433,7 +433,6 @@ pub fn call(name: &str, args: &[Value]) -> Option<Result<Value, String>> {
             h.alloc(JsObj::Builtin("EventEmitter".into()))
         })),
         "EventEmitter" => events::static_call(m, args)?,
-        n if stream::is_class(n) => stream::static_call(n, m, args)?,
         "console" => console::call(m, args)?,
         "child_process" => child_process::call(m, args)?,
         "dns" => dns::call(m, args)?,
@@ -477,8 +476,7 @@ pub fn call(name: &str, args: &[Value]) -> Option<Result<Value, String>> {
         "trace_events" => trace_events::call(m, args)?,
         "module" => node_module::call(m, args)?,
         "Module" => node_module::static_call(m, args)?,
-        "stream/consumers" => stream_consumers::call(m, args)?,
-        "stream/promises" => stream_promises::call(m, args)?,
+        "nodelib" => nodelib::call(m, args)?,
         _ if is_unimplemented(ns) => Err(format!("Error: {ns}.{m} is not implemented in node-js")),
         _ => return None,
     })
@@ -619,12 +617,6 @@ fn constant_uncached(ns: &str, name: &str) -> Option<Value> {
         "assert" if name == "strict" => Some(with_host(|h| {
             h.alloc(JsObj::Builtin("assertStrict".into()))
         })),
-        // Every stream class's `.prototype` is the REAL prototype object the
-        // hierarchy hangs off, not a `Builtin("X.prototype")` handle — an ES5
-        // subclass reads it and passes it to `Object.create`, and
-        // `getPrototypeOf(Readable.prototype)` has to reach `Stream.prototype`.
-        n if stream::is_class(n) && name == "prototype" => with_host(|h| h.ensure_ctor_proto(n)),
-        "stream" | "Stream" => stream::constant(name),
         "http" => http::constant(name),
         "string_decoder" if name == "StringDecoder" => Some(with_host(|h| {
             h.alloc(JsObj::Builtin("StringDecoder".into()))
@@ -710,7 +702,6 @@ pub fn construct(name: &str, args: &[Value]) -> Option<Result<Value, String>> {
         "TextDecoder" => Some(typedarray::construct_text_decoder(args)),
         "DataView" => Some(typedarray::construct_dataview(args)),
         n if typedarray::is_ctor(n) => Some(typedarray::construct(n, args)),
-        n if stream::is_class(n) => Some(Ok(stream::construct(n, args))),
         "AsyncLocalStorage" | "AsyncResource" => async_hooks::construct(name, args),
         "Script" => Some(vm::construct(args)),
         "URLSearchParams" => Some(url::construct_search_params(args)),
@@ -802,8 +793,6 @@ pub fn instance_has_method(tag: &str, name: &str) -> bool {
 /// inherited nothing.
 pub fn native_parent(ctor: &str) -> Option<&'static str> {
     match ctor {
-        "Readable" | "Writable" | "Duplex" | "Transform" | "PassThrough" => Some("Stream"),
-        "Stream" => Some("EventEmitter"),
         // Emitter-backed native classes: `child instanceof EventEmitter` holds
         // in node, and the emitter methods are inherited.
         "ChildProcess" | "Socket" | "Server" => Some("EventEmitter"),
@@ -1063,17 +1052,6 @@ pub fn instance_method_lists(tag: &str) -> (&'static [&'static str], &'static [&
         "DataView" => typedarray::DATAVIEW_METHODS,
         "ArrayBuffer" => &["slice", "resize", "transfer", "transferToFixedLength"],
         "Date" => date::INSTANCE_METHODS,
-        "Readable" | "Writable" | "Duplex" | "Transform" | "PassThrough" | "Stream" => &[
-            "read",
-            "write",
-            "end",
-            "pipe",
-            "pause",
-            "resume",
-            "setEncoding",
-            "destroy",
-            "push",
-        ],
         // `toJSON` comes AFTER the accessors — see `instance_late_methods`.
         "URL" => &["toString"],
         "AsyncLocalStorage" => async_hooks::ALS_METHODS,
@@ -1205,12 +1183,6 @@ pub fn instance_method_lists(tag: &str) -> (&'static [&'static str], &'static [&
             | "ServerResponse"
             | "IncomingMessage"
             | "EventEmitter"
-            | "Readable"
-            | "Writable"
-            | "Duplex"
-            | "Transform"
-            | "PassThrough"
-            | "Stream"
             | "UdpSocket"
             | "Worker"
             | "MessagePort"
@@ -1325,9 +1297,6 @@ pub fn instance_call(
         "Server" | "Socket" | "BlockList" => net::instance_call(tag, recv, method, args),
         "IncomingMessage" | "ServerResponse" | "ClientRequest" | "Agent" => {
             http::instance_call(tag, recv, method, args)
-        }
-        "Readable" | "Writable" | "Duplex" | "Transform" | "PassThrough" | "Stream" => {
-            stream::instance_call(tag, recv, method, args)
         }
         "Cipheriv" | "Decipheriv" => crypto::cipher_instance_call(tag, recv, method, &args),
         "Sign" | "Verify" => crypto::sign_verify_instance_call(tag, recv, method, &args),

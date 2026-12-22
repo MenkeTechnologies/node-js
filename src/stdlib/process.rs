@@ -774,11 +774,7 @@ pub fn call(method: &str, args: &[Value]) -> Option<Result<Value, String>> {
         "availableMemory" | "constrainedMemory" => Ok(Value::Float(0.0)),
         "getBuiltinModule" => {
             let id = super::arg_str(args, 0);
-            let id = id.strip_prefix("node:").unwrap_or(&id);
-            match crate::stdlib::resolve(id) {
-                Some(ns) => Ok(with_host(|h| h.alloc(JsObj::Builtin(ns.to_string())))),
-                None => Ok(Value::Undef),
-            }
+            crate::stdlib::core_module(&id).unwrap_or(Ok(Value::Undef))
         }
         "openStdin" => Ok(std_stream(0)),
 

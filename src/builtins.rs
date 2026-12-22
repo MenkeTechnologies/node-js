@@ -2482,9 +2482,6 @@ fn is_builtin_ctor(name: &str) -> bool {
             | "Timeout"
             | "Immediate"
     ) || host::ERROR_NAMES.contains(&name)
-        // The stream base classes are constructors too, and `require('stream')`
-        // IS `Stream`, so `require('stream').name` has to answer.
-        || crate::stdlib::stream::is_class(name)
 }
 
 /// The intrinsic key of the method `<instance>.<method>` resolves to, so a bound
@@ -8613,18 +8610,6 @@ pub fn call_builtin_function(name: &str, args: Vec<Value>) -> Result<Value, Stri
         "structuredClone" => structured_clone(args),
         // The ES module loader's natives (`esm.rs`), handed to `esm_loader.js`.
         _ if name.starts_with("@@esm.") => crate::esm::native(&name["@@esm.".len()..], &args),
-        // The deferred drain a `Readable.from` schedules; the suffix is the
-        // stream's heap index.
-        _ if name.starts_with("@@transformCb:") => {
-            let idx: u32 = name["@@transformCb:".len()..].parse().unwrap_or(0);
-            crate::stdlib::stream::transform_callback(&Value::Obj(idx), &args)?;
-            Ok(Value::Undef)
-        }
-        _ if name.starts_with("@@streamFlush:") => {
-            let idx: u32 = name["@@streamFlush:".len()..].parse().unwrap_or(0);
-            crate::stdlib::stream::flush_from(&Value::Obj(idx))?;
-            Ok(Value::Undef)
-        }
         // Same implementation the `buffer` module exposes; only the binding was
         // missing.
         "btoa" | "atob" => crate::stdlib::buffer::module_call(name, &args)
@@ -8649,11 +8634,6 @@ pub fn call_builtin_function(name: &str, args: Vec<Value>) -> Result<Value, Stri
             let idx: u32 = name["@@evunlisten:".len()..].parse().unwrap_or(0);
             crate::stdlib::event_target::unlisten(idx)
         }
-        // The `callback` handed to a `new Writable({ write(chunk, enc, cb) })`
-        // implementation. Nothing here waits on backpressure, so it only has to
-        // BE callable — an implementation that ends with `cb()`, which the
-        // stream contract requires, would otherwise throw.
-        "@@streamWriteCallback" => Ok(Value::Undef),
         "queueMicrotask" | "process.nextTick" => {
             let cb = arg0(&args);
             require_callback(&cb)?;

@@ -1343,7 +1343,7 @@ pub struct Resolved {
 fn builtin(spec: &str) -> Option<Resolved> {
     // The URL names the module as written (`node:events`), not the internal
     // namespace `stdlib::resolve` maps it to.
-    crate::stdlib::resolve(spec).map(|_| Resolved {
+    crate::stdlib::is_core(spec).then(|| Resolved {
         url: format!("node:{}", spec.strip_prefix("node:").unwrap_or(spec)),
         file: String::new(),
         format: Format::Builtin,

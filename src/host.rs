@@ -8970,6 +8970,14 @@ pub fn call_method(recv: &Value, name: &str, args: Vec<Value>) -> Result<Value, 
                     return invoke(&f, args, Some(recv.clone()));
                 }
             }
+            // A getter on the chain yielding the method (`stream`'s lazily
+            // loaded `Readable.prototype.map`), as for a plain object below.
+            if let Some((Some(getter), _)) = with_host(|h| lookup_accessor(h, recv, name)) {
+                let f = invoke(&getter, Vec::new(), Some(recv.clone()))?;
+                if with_host(|h| is_callable(h, &f)) {
+                    return invoke(&f, args, Some(recv.clone()));
+                }
+            }
             // `Object.prototype` methods reach a native instance too — a Buffer
             // inherits `hasOwnProperty`/`isPrototypeOf` through its prototype
             // chain, and the native dispatcher has no entry for them.
@@ -11334,8 +11342,6 @@ pub fn builtin_is_callable(n: &str) -> bool {
             | "function"
             | "path/win32"
             | "fs/promises"
-            | "stream/promises"
-            | "stream/consumers"
             | "stream/web"
             | "timers/promises"
             | "dns/promises"

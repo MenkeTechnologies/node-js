@@ -683,8 +683,6 @@ pub(crate) fn custom_promisified(builtin: &str) -> Option<Result<Value, String>>
     match builtin {
         "setTimeout" => return alias("timers/promises.setTimeout"),
         "setImmediate" => return alias("timers/promises.setImmediate"),
-        "stream.pipeline" | "Stream.pipeline" => return alias("stream/promises.pipeline"),
-        "stream.finished" | "Stream.finished" => return alias("stream/promises.finished"),
         "fs.exists" | "child_process.exec" | "child_process.execFile" => {}
         _ => return None,
     }

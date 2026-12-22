@@ -360,13 +360,9 @@ pub fn resolve(spec: &str, from_dir: &Path) -> Option<PathBuf> {
 /// top-level `require` builtin and the per-module `__cjs_require`. Returns the
 /// module's exports value.
 pub fn require(spec: &str, from_dir: &Path, from_file: &str) -> Result<Value, String> {
-    // Core module: the native namespace value, never a file (mirrors the legacy
-    // `require` path — `require('events')` yields the EventEmitter ctor, etc.).
-    if let Some(v) = crate::stdlib::data_module(spec) {
-        return Ok(v);
-    }
-    if let Some(ns) = crate::stdlib::resolve(spec) {
-        return Ok(with_host(|h| h.alloc(JsObj::Builtin(ns.to_string()))));
+    // A core module, never a file.
+    if let Some(core) = crate::stdlib::core_module(spec) {
+        return core;
     }
     // Resolution is filesystem work — a `node_modules` walk, a set of extension
     // probes, then `canonicalize` — and a program that requires the same

@@ -65,9 +65,12 @@ const BUILTIN_MODULES: &[&str] = &[
     "punycode",
     "querystring",
     "readline",
+    "readline/promises",
     "repl",
     "stream",
     "stream/consumers",
+    "stream/promises",
+    "stream/web",
     "string_decoder",
     "timers",
     "timers/promises",
@@ -150,7 +153,7 @@ pub fn static_constant(name: &str) -> Option<Value> {
 fn is_builtin(args: &[Value]) -> Value {
     let name = super::arg_str(args, 0);
     let base = name.strip_prefix("node:").unwrap_or(&name);
-    Value::Bool(crate::stdlib::resolve(base).is_some() || name.starts_with("node:"))
+    Value::Bool(crate::stdlib::is_core(base) || name.starts_with("node:"))
 }
 
 /// `module.createRequire(filename)` — a `require` bound to `filename`'s directory.

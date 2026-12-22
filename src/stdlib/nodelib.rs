@@ -1,0 +1,196 @@
+//! Node's own JavaScript library, run as node runs it.
+//!
+//! `stream`, `stream/promises`, `stream/consumers`, `zlib` and the file
+//! streams are ordinary JavaScript in node, and their observable behaviour —
+//! which tick `finish` lands on, when `drain` fires, how an error crosses a
+//! `pipeline` — IS that code. The files under `nodelib/` are node's, embedded;
+//! `nodelib/bootstrap.js` supplies `primordials`, `internalBinding` and the
+//! `internal/*` modules they import. Each file is compiled on its first
+//! `require`, so a program that uses no stream pays nothing.
+
+use crate::host::{invoke, with_host, JsObj};
+use fusevm::Value;
+use indexmap::IndexMap;
+use std::cell::RefCell;
+
+/// The embedded files, by the id node requires them under.
+const FILES: &[(&str, &str)] = &[
+    (
+        "internal/events/abort_listener",
+        include_str!("nodelib/internal/events/abort_listener.js"),
+    ),
+    (
+        "internal/fixed_queue",
+        include_str!("nodelib/internal/fixed_queue.js"),
+    ),
+    (
+        "internal/fs/streams",
+        include_str!("nodelib/internal/fs/streams.js"),
+    ),
+    (
+        "internal/streams/add-abort-signal",
+        include_str!("nodelib/internal/streams/add-abort-signal.js"),
+    ),
+    (
+        "internal/streams/compose",
+        include_str!("nodelib/internal/streams/compose.js"),
+    ),
+    (
+        "internal/streams/destroy",
+        include_str!("nodelib/internal/streams/destroy.js"),
+    ),
+    (
+        "internal/streams/duplex",
+        include_str!("nodelib/internal/streams/duplex.js"),
+    ),
+    (
+        "internal/streams/duplexify",
+        include_str!("nodelib/internal/streams/duplexify.js"),
+    ),
+    (
+        "internal/streams/duplexpair",
+        include_str!("nodelib/internal/streams/duplexpair.js"),
+    ),
+    (
+        "internal/streams/end-of-stream",
+        include_str!("nodelib/internal/streams/end-of-stream.js"),
+    ),
+    (
+        "internal/streams/from",
+        include_str!("nodelib/internal/streams/from.js"),
+    ),
+    (
+        "internal/streams/iter/types",
+        include_str!("nodelib/internal/streams/iter/types.js"),
+    ),
+    (
+        "internal/streams/legacy",
+        include_str!("nodelib/internal/streams/legacy.js"),
+    ),
+    (
+        "internal/streams/operators",
+        include_str!("nodelib/internal/streams/operators.js"),
+    ),
+    (
+        "internal/streams/passthrough",
+        include_str!("nodelib/internal/streams/passthrough.js"),
+    ),
+    (
+        "internal/streams/pipeline",
+        include_str!("nodelib/internal/streams/pipeline.js"),
+    ),
+    (
+        "internal/streams/readable",
+        include_str!("nodelib/internal/streams/readable.js"),
+    ),
+    (
+        "internal/streams/state",
+        include_str!("nodelib/internal/streams/state.js"),
+    ),
+    (
+        "internal/streams/transform",
+        include_str!("nodelib/internal/streams/transform.js"),
+    ),
+    (
+        "internal/streams/utils",
+        include_str!("nodelib/internal/streams/utils.js"),
+    ),
+    (
+        "internal/streams/writable",
+        include_str!("nodelib/internal/streams/writable.js"),
+    ),
+    (
+        "internal/validators",
+        include_str!("nodelib/internal/validators.js"),
+    ),
+    (
+        "internal/webstreams/adapters",
+        include_str!("nodelib/internal/webstreams/adapters.js"),
+    ),
+    ("stream", include_str!("nodelib/stream.js")),
+    (
+        "stream/consumers",
+        include_str!("nodelib/stream/consumers.js"),
+    ),
+    (
+        "stream/promises",
+        include_str!("nodelib/stream/promises.js"),
+    ),
+    ("zlib", include_str!("nodelib/zlib.js")),
+];
+
+/// The public core modules served from here: `require(id)` is the file's
+/// `module.exports`, not a native namespace.
+const PUBLIC: &[&str] = &["stream", "stream/consumers", "stream/promises"];
+
+thread_local! {
+    static REQUIRE: RefCell<Option<Value>> = const { RefCell::new(None) };
+}
+
+/// Whether `require(id)` is answered by an embedded file.
+pub fn is_public(id: &str) -> bool {
+    PUBLIC.contains(&id)
+}
+
+/// `require(id)` inside node's library: an embedded file, a bootstrap module
+/// or a native core module.
+pub fn require(id: &str) -> Result<Value, String> {
+    let loader = match REQUIRE.with(|r| r.borrow().clone()) {
+        Some(f) => f,
+        None => {
+            let factory = crate::eval_internal(include_str!("nodelib/bootstrap.js"))?;
+            let args = with_host(|h| {
+                let global = h.global_object();
+                let mut args = vec![global];
+                for hook in [
+                    "@@compile",
+                    "util.@@nodeError",
+                    "@@require",
+                    "@@webInternal",
+                ] {
+                    let name = match hook.strip_prefix("@@") {
+                        Some(_) => format!("nodelib.{hook}"),
+                        None => hook.to_string(),
+                    };
+                    args.push(h.alloc(JsObj::Builtin(name)));
+                }
+                args.push(h.new_object(IndexMap::new()));
+                args
+            });
+            let f = invoke(&factory, args, None)?;
+            REQUIRE.with(|r| *r.borrow_mut() = Some(f.clone()));
+            f
+        }
+    };
+    let id = with_host(|h| h.new_str(id));
+    invoke(&loader, vec![id], None)
+}
+
+/// A member of an embedded module.
+pub fn member(id: &str, name: &str) -> Result<Value, String> {
+    crate::builtins::get_property(&require(id)?, name)
+}
+
+/// The host hooks `bootstrap.js` is handed.
+pub const METHODS: &[&str] = &["@@compile", "@@require", "@@webInternal"];
+
+pub fn call(method: &str, args: &[Value]) -> Option<Result<Value, String>> {
+    let id = super::arg_str(args, 0);
+    Some(match method {
+        "@@compile" => compile(&id),
+        "@@require" => crate::module::require(&id, std::path::Path::new("/"), ""),
+        "@@webInternal" => super::stream_web::internal_module(&id),
+        _ => return None,
+    })
+}
+
+/// The file `id` in node's builtin wrapper (`BuiltinLoader::LookupAndCompile`'s
+/// parameter list), or `undefined`.
+fn compile(id: &str) -> Result<Value, String> {
+    let Some((_, src)) = FILES.iter().find(|(name, _)| *name == id) else {
+        return Ok(Value::Undef);
+    };
+    crate::eval_internal(&format!(
+        "(function (exports, require, module, process, internalBinding, primordials) {{{src}\n}})"
+    ))
+}
