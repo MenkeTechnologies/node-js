@@ -2783,15 +2783,15 @@ impl Compiler {
                 }
                 MemberKind::Field if m.is_static => {
                     // A static field is evaluated once at class-definition time and
-                    // set as an own property of the constructor: `[class]` stays on
-                    // the stack, `Dup` it as the SETATTR receiver.
+                    // defined (7.3.7 DefineField, not assigned) on the constructor,
+                    // so it replaces the class's own `name` or `length` and never
+                    // runs an inherited setter.
                     let slot = self.emit_static_initializer(b, m.field_init.as_ref());
-                    b.emit(Op::Dup, 0);
-                    b.emit(Op::Dup, 0); // [class, class, class]
-                    self.emit_field_key(b, m, stash.get(&idx))?; // [class, class, class, name]
-                    b.emit(Op::Swap, 0); // [class, class, name, class]
+                    b.emit(Op::Dup, 0); // [class, class]
+                    self.emit_field_key(b, m, stash.get(&idx))?; // [class, class, name]
+                    b.emit(Op::Swap, 0); // [class, name, class]
                     self.name_const(b, &slot);
-                    b.emit(Op::CallBuiltin(ops::CALL_METHOD, 2), 0); // [class, class, name, val]
+                    b.emit(Op::CallBuiltin(ops::CALL_METHOD, 2), 0); // [class, name, val]
                                                                      // 15.7.10: a static field's initializer is named after the
                                                                      // field (`static s = function(){}` → `s`).
                     if let Some(e) = m.field_init.as_ref().filter(|e| Self::is_anon_fn_def(e)) {
@@ -2808,9 +2808,11 @@ impl Compiler {
                             }
                         }
                     }
-                    // [class, class, name, val] -> SETATTR sets on the class -> [class, val]
-                    b.emit(Op::CallBuiltin(ops::SETATTR, 3), 0);
-                    b.emit(Op::Pop, 0); // drop the returned value -> [class]
+                    b.emit(Op::LoadInt(member::STATIC_FIELD), 0);
+                    b.emit(Op::Swap, 0); // [class, name, kind, val]
+                    b.emit(Op::LoadTrue, 0); // is_static
+                    b.emit(Op::Swap, 0); // [class, name, kind, static, val]
+                    b.emit(Op::CallBuiltin(ops::DEF_MEMBER, 5), 0); // -> [class]
                     self.emit_drop_slot(b, &slot);
                 }
                 MemberKind::Field => {

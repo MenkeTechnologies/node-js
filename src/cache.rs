@@ -83,7 +83,9 @@ use std::path::PathBuf;
 ///     — the per-op record a stack frame and a fatal error's source arrow are
 ///     read from. A v14 blob has none, so every stack would lose its
 ///     `file:line:col`.
-const SCHEMA: u64 = 15;
+/// v16: a public static field is defined (`DEF_MEMBER`), not assigned (`SETATTR`);
+///     a v15 blob would keep ignoring `static name = …`.
+const SCHEMA: u64 = 16;
 
 /// The outer, rkyv-archived shard: a flat list of (key, bincode-blob) entries.
 #[derive(Archive, RkyvSer, RkyvDe, Default)]

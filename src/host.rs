@@ -10266,10 +10266,13 @@ pub fn define_member(class_val: &Value, name: &str, kind: i64, is_static: bool, 
             h.note_private_method(name);
         }
         // Give the method its home class for `super.x()`, and record whether it
-        // is static — `super` resolves against a different object either way.
-        if let Some(JsObj::Func(f)) = h.get_mut(&func) {
-            f.home_class = Some(cname);
-            f.home_static = is_static;
+        // is static — `super` resolves against a different object either way. A
+        // function held by a static FIELD is only a value there.
+        if kind != member::STATIC_FIELD {
+            if let Some(JsObj::Func(f)) = h.get_mut(&func) {
+                f.home_class = Some(cname);
+                f.home_static = is_static;
+            }
         }
         // Static members live on the constructor (fn-props / static accessors);
         // instance members on the prototype.
@@ -10291,7 +10294,11 @@ pub fn define_member(class_val: &Value, name: &str, kind: i64, is_static: bool, 
                     if let Some(JsObj::Class(c)) = h.get_mut(class_val) {
                         c.statics.insert(name.to_string(), func.clone());
                     }
+                    h.remove_accessor(class_val, name);
                     h.set_fn_prop(class_val, name, func);
+                    if !name.starts_with('#') {
+                        h.set_prop_attrs(class_val, name, PropAttrs::default());
+                    }
                     return;
                 }
                 if is_static {
@@ -11789,6 +11796,10 @@ pub fn lookup_accessor(
     // so a getter reading `this.x` sees the subclass, per 10.2.4.
     let mut cls = recv.clone();
     while let Some(JsObj::Class(_)) = h.get(&cls) {
+        // A data property nearer than the accessor shadows it.
+        if h.fn_prop(&cls, key).is_some() {
+            return None;
+        }
         let Some(parent) = h.class_ctor_parent(&cls) else {
             break;
         };

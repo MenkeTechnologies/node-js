@@ -1287,6 +1287,20 @@ impl Parser {
         }
         // The member key (computed `[expr]`, string, number, or identifier).
         let (key, computed) = self.parse_property_key()?;
+        // 15.7.1: a class's `prototype` is fixed, and `constructor` is a method.
+        if let (Expr::Str(k), false) = (&key, computed) {
+            if is_static && k == "prototype" {
+                return Err(
+                    "SyntaxError: Classes may not have a static property named 'prototype'"
+                        .to_string(),
+                );
+            }
+            if k == "constructor" && kind == MemberKind::Method && !self.is_punct("(") {
+                return Err(
+                    "SyntaxError: Classes may not have a field named 'constructor'".to_string(),
+                );
+            }
+        }
         // A field (no parentheses) vs a method.
         if kind == MemberKind::Method && !self.is_punct("(") {
             let field_init = if self.eat_punct("=") {

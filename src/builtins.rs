@@ -3039,19 +3039,10 @@ fn function_property(recv: &Value, name: &str) -> Value {
     }
     // A class static, inherited down the constructor chain.
     if with_host(|h| h.kind_of(recv)) == Some(ObjKind::Class) {
-        if let Some(v) = with_host(|h| h.class_static(recv, name)) {
-            return v;
-        }
-        // A class's own `name` and `length` are its own, not the builtin
-        // ancestor's: `class A extends Array {}` has `A.name === "A"` and
-        // `A.length === 0`, but both were read off `Array`. Only a class that
-        // WOULD fall through to an ancestor takes this path; a plain class keeps
-        // the ordinary computation below.
-        if matches!(name, "name" | "length")
-            && with_host(|h| h.class_static(recv, name)).is_none()
-            && with_host(|h| h.class_builtin_ancestor(recv))
-                .is_some_and(|a| matches!(with_host(|h| h.kind_of(&a)), Some(ObjKind::Builtin)))
-        {
+        // `name` and `length` are own properties of EVERY class, so neither is
+        // ever inherited: `class A extends Array {}` has `A.name === "A"` and
+        // `A.length === 0`, and `static name = 'x'` renames that class alone.
+        if matches!(name, "name" | "length") {
             if let Some(v) = with_host(|h| h.fn_prop(recv, name)) {
                 return v;
             }
@@ -3069,6 +3060,9 @@ fn function_property(recv: &Value, name: &str) -> Value {
                 Some(c) => get_property(&c, "length").unwrap_or(Value::Float(0.0)),
                 None => Value::Float(0.0),
             };
+        }
+        if let Some(v) = with_host(|h| h.class_static(recv, name)) {
+            return v;
         }
         // `Symbol.species` is an accessor returning `this`, so a subclass that
         // does not override it IS its own species. Reading it off the builtin
@@ -16759,7 +16753,12 @@ fn synthesized_own_descriptor(obj: &Value, key: &str) -> Option<(Value, host::Pr
                 },
             ));
         }
-        return Some((get_property(obj, key).ok()?, ro_configurable));
+        // A static field or `defineProperty` replaced it, attributes included.
+        let attrs = with_host(|h| {
+            h.fn_prop(obj, key)
+                .map_or(ro_configurable, |_| h.prop_attrs(obj, key))
+        });
+        return Some((get_property(obj, key).ok()?, attrs));
     }
     // A typed array's elements are own, enumerable, writable, configurable
     // properties; an index past the end owns nothing.
