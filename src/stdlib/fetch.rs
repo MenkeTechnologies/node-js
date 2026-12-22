@@ -432,7 +432,10 @@ pub fn construct_response(args: &[Value]) -> Result<Value, String> {
     if let Some(hv) = prop(&init, "headers") {
         headers = init_header_entries(&hv);
     }
-    Ok(build_response(status, &status_text, &headers, &body, ""))
+    add_body_type(&mut headers, args.first());
+    let response = build_response(status, &status_text, &headers, &body, "");
+    set_prop(&response, "type", new_str("default"));
+    Ok(response)
 }
 
 /// `new Request(input, init)`.
@@ -448,12 +451,15 @@ pub fn construct_request(args: &[Value]) -> Result<Value, String> {
         .map(|v| str_of(&v).to_ascii_uppercase())
         .unwrap_or_else(|| "GET".into());
     let headers_obj = construct_headers(&[])?;
-    if let Some(hv) = prop(&init, "headers") {
-        for (k, v) in init_header_entries(&hv) {
-            append_header(&headers_obj, &k, &v);
-        }
+    let mut headers = prop(&init, "headers")
+        .map(|hv| init_header_entries(&hv))
+        .unwrap_or_default();
+    let body = prop(&init, "body");
+    add_body_type(&mut headers, body.as_ref());
+    for (k, v) in &headers {
+        append_header(&headers_obj, k, v);
     }
-    let body = body_init_bytes(prop(&init, "body").as_ref());
+    let body = body_init_bytes(body.as_ref());
     let body_arr = store_body(&body);
     let obj = with_host(|h| {
         let mut m = IndexMap::new();
@@ -467,6 +473,32 @@ pub fn construct_request(args: &[Value]) -> Result<Value, String> {
     });
     with_host(|h| h.hide_prop(&obj, "@@body"));
     Ok(obj)
+}
+
+/// The `Content-Type` extracting a `BodyInit` yields (Fetch, "extract a body"
+/// step 10): a string and a URLSearchParams have one, a Blob its own type.
+fn body_init_type(v: Option<&Value>) -> Option<String> {
+    let v = v.filter(|v| !with_host(|h| h.is_nullish(v)))?;
+    match super::native_tag(v).as_deref() {
+        Some("Blob" | "File") => prop(v, "type")
+            .map(|t| str_of(&t))
+            .filter(|t| !t.is_empty()),
+        Some("URLSearchParams") => Some("application/x-www-form-urlencoded;charset=UTF-8".into()),
+        Some("TypedArray" | "Buffer" | "DataView" | "ArrayBuffer" | "Response" | "Request") => None,
+        _ => Some("text/plain;charset=UTF-8".into()),
+    }
+}
+
+/// Add the body's own type to `headers` unless they already name one.
+fn add_body_type(headers: &mut Vec<(String, String)>, body: Option<&Value>) {
+    if let Some(t) = body_init_type(body) {
+        if !headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+        {
+            headers.push(("content-type".into(), t));
+        }
+    }
 }
 
 /// The bytes a `BodyInit` contributes: a string encodes as UTF-8, a typed array
@@ -490,7 +522,9 @@ fn body_init_bytes(v: Option<&Value>) -> Vec<u8> {
         _ => {}
     }
     if super::native_tag(v).as_deref() == Some("URLSearchParams") {
-        return str_of(v).into_bytes();
+        return crate::host::call_method(v, "toString", Vec::new())
+            .map(|s| str_of(&s).into_bytes())
+            .unwrap_or_default();
     }
     str_of(v).into_bytes()
 }
@@ -1158,6 +1192,7 @@ pub fn fetch(args: &[Value]) -> Result<Value, String> {
     if let Some(hv) = prop(&init, "headers") {
         headers.extend(init_header_entries(&hv));
     }
+    add_body_type(&mut headers, prop(&init, "body").as_ref());
 
     let body = match prop(&init, "body") {
         Some(b) => body_init_bytes(Some(&b)),
