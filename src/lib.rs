@@ -203,12 +203,20 @@ pub fn run_compiled(prog: compiler::Program) -> Result<Value, String> {
     run_compiled_from(prog, None)
 }
 
+/// [`run_compiled`] for a CommonJS entry FILE. Node wraps one in a function, so
+/// its top-level bindings are that function's locals; `-e`, stdin and a REPL
+/// input are Scripts, whose bindings are global.
+fn run_entry_file(prog: compiler::Program, entry: Option<&str>) -> Result<Value, String> {
+    let chunk = load_merged_from(prog, entry.map(host::ScriptOrigin::named));
+    host::run_main(chunk, true)
+}
+
 /// [`run_compiled`] for the entry script, named `origin` (see [`load_merged_from`]).
 pub fn run_compiled_from(
     prog: compiler::Program,
     origin: Option<host::ScriptOrigin>,
 ) -> Result<Value, String> {
-    host::run_main(load_merged_from(prog, origin))
+    host::run_main(load_merged_from(prog, origin), false)
 }
 
 /// `process.exitCode` as the program left it, or `None` if it was never set.
@@ -459,7 +467,7 @@ pub fn eval_file(path: &str) -> Result<Value, String> {
         None => match compile_or_load(&src) {
             Ok(prog) => {
                 module::install_entry_globals(&entry);
-                return run_compiled_from(prog, Some(host::ScriptOrigin::named(&entry)));
+                return run_entry_file(prog, Some(&entry));
             }
             Err(e) => {
                 let at = parser::take_error_pos();
@@ -479,7 +487,7 @@ pub fn eval_file(path: &str) -> Result<Value, String> {
         let at = parser::take_error_pos();
         syntax_error(&src, &entry, e, at)
     })?;
-    run_compiled_from(prog, Some(host::ScriptOrigin::named(&entry)))
+    run_entry_file(prog, Some(&entry))
 }
 
 /// A SyntaxError (or other compile error) `e` from the entry script `src`,
@@ -496,7 +504,7 @@ pub fn eval_file_debug(path: &str) -> Result<Value, String> {
     let prog = compile_debug(&src)?;
     host::reset_host();
     host::set_debug_mode(true);
-    let r = run_compiled(prog);
+    let r = run_entry_file(prog, None);
     host::set_debug_mode(false);
     r
 }

@@ -1071,6 +1071,10 @@ pub struct JsHost {
     /// Top-level `const` names (a module frame declares into `globals`), so an
     /// assignment to one throws the same way a block-scoped `const` does.
     global_consts: rustc_hash::FxHashSet<String>,
+    /// Script-level `let`/`const`/`class` names. They share the globals map with
+    /// the global object's own properties but are not properties of it (9.1.1.4:
+    /// the declarative half of the global environment record).
+    global_lexicals: rustc_hash::FxHashSet<String>,
     /// The frame stack (bottom = module).
     frames: Vec<Frame>,
     /// The program's top-level scope — the scope runtime-compiled source runs in
@@ -1522,6 +1526,7 @@ impl JsHost {
             tries: Vec::new(),
             globals: VarMap::default(),
             global_consts: rustc_hash::FxHashSet::default(),
+            global_lexicals: Default::default(),
             frames: vec![Frame {
                 env: global_env.clone(),
                 base_env: global_env.clone(),
@@ -3376,7 +3381,12 @@ impl JsHost {
         }
         self.globals.get(name).cloned()
     }
+    /// The global OBJECT's own property `name`, which a script-level lexical
+    /// binding is not.
     pub fn read_global(&self, name: &str) -> Option<Value> {
+        if self.global_lexicals.contains(name) {
+            return None;
+        }
         self.globals.get(name).cloned()
     }
 
@@ -3447,11 +3457,20 @@ impl JsHost {
         true
     }
 
+    /// Whether a `let`/`const`/`class` declared here is a global lexical
+    /// binding: a script's top level, outside any block. The entry file is not
+    /// one (`module_scope`): node wraps it in a function, so its bindings are
+    /// that function's, and the runtime's own JavaScript — which runs in global
+    /// scope — never sees a program's `const Reflect = …` as its own `Reflect`.
+    fn declares_globally(&self) -> bool {
+        let f = self.frame();
+        f.is_module && !self.module_scope && Rc::ptr_eq(&f.env, &f.base_env)
+    }
+
     /// Declare a `const` binding: the same placement as [`Self::declare_name`],
     /// plus recording the name as immutable in whichever scope received it.
     pub fn declare_const_name(&mut self, name: &str, val: Value) {
-        let f = self.frame();
-        let to_globals = f.is_module && Rc::ptr_eq(&f.env, &f.base_env);
+        let to_globals = self.declares_globally();
         self.declare_name(name, val);
         if to_globals {
             self.global_consts.insert(name.to_string());
@@ -3486,13 +3505,12 @@ impl JsHost {
     /// `let x = 1; { x; let x = 2 }` used to read the outer `1`.
     pub fn hoist_tdz(&mut self, name: &str) {
         let marker = self.tdz_marker();
-        let f = self.frame();
-        // At module top level a lexical binding lives in `globals`, which is ALSO
+        // At a script's top level a lexical binding lives in `globals`, which is ALSO
         // what backs `globalThis.<name>` — so parking the marker there exposes it
         // to JavaScript, and `const crypto = …` made `globalThis.crypto` read
         // back as the marker. Top-level dead zones are tracked in a separate set
         // that only the name-read path consults.
-        if f.is_module && Rc::ptr_eq(&f.env, &f.base_env) {
+        if self.declares_globally() {
             if !self.globals.contains_key(name) {
                 self.tdz_globals.insert(name.to_string());
             }
@@ -3509,9 +3527,9 @@ impl JsHost {
     /// the module frame there is no local env, so those names become globals; once
     /// a block scope is open the binding belongs to that block.
     pub fn declare_name(&mut self, name: &str, val: Value) {
-        let f = self.frame();
-        if f.is_module && Rc::ptr_eq(&f.env, &f.base_env) {
+        if self.declares_globally() {
             self.tdz_globals.remove(name);
+            self.global_lexicals.insert(name.to_string());
             self.globals.insert(name.to_string(), val);
         } else {
             self.cur_env()
@@ -4705,8 +4723,20 @@ fn run_chunk_in_global_scope_inner(chunk: Chunk, own_lexical: bool) -> Result<Va
 /// Run the top-level program chunk, then drain the event loop (microtasks +
 /// timers) until quiescent — matching Node, which keeps the process alive while
 /// pending async work remains.
-pub fn run_main(chunk: Chunk) -> Result<Value, String> {
-    with_host(|h| h.module_scope = true);
+///
+/// `file` says the program is a CommonJS entry file, which node runs inside a
+/// wrapper function; any other entry point is a Script, run in global scope.
+pub fn run_main(chunk: Chunk, file: bool) -> Result<Value, String> {
+    with_host(|h| {
+        h.module_scope = file;
+        if file {
+            let env = child_env(h.global_env.clone());
+            if let Some(f) = h.frames.last_mut() {
+                f.base_env = env.clone();
+                f.env = env;
+            }
+        }
+    });
     let mut r = run_chunk_on(chunk);
     with_host(|h| {
         h.signal = None;
@@ -8323,11 +8353,18 @@ impl JsHost {
             // The globals map holds every script-created global in CREATION
             // order (`globalThis.y = 1` writes it as well as the property map),
             // so it is walked before the property map's own order.
-            let mut listed: Vec<String> = crate::builtins::enumerable_lazy_globals()
-                .map(str::to_string)
-                .collect();
+            let mut listed: Vec<String> = if enum_only {
+                crate::builtins::enumerable_lazy_globals()
+                    .map(str::to_string)
+                    .collect()
+            } else {
+                crate::builtins::own_lazy_globals()
+                    .map(str::to_string)
+                    .collect()
+            };
             for k in self.globals.keys() {
                 if crate::builtins::is_script_global_name(k)
+                    && !self.global_lexicals.contains(k)
                     && (!enum_only || self.prop_attrs(v, k).enumerable)
                     && !listed.contains(k)
                 {

@@ -2315,6 +2315,33 @@ const ENTRY_PROBE: &str = r#"
     console.log(JSON.stringify(Object.keys(module)));
 "#;
 
+/// `-e` and stdin are Scripts: their `let`/`const`/`class` are global lexical
+/// bindings (seen by an indirect eval, not on the global object) and their
+/// `var`s global-object properties. A file's are its wrapper's locals.
+/// `node v26.15.1`.
+#[test]
+fn script_entry_points_bind_globally_and_a_file_does_not() {
+    const PROBE: &str = r#"
+        let q = 1; const c = 2; var v = 3; class K {}
+        console.log(["q", "c", "v", "typeof K"].map((n) => {
+            try { return (0, eval)(n); } catch (e) { return e.message; }
+        }).join("|"));
+        const keys = Object.keys(globalThis);
+        console.log(globalThis.v, globalThis.q, keys.includes("v"), keys.includes("q"));
+    "#;
+    for entry in ["-e", "-"] {
+        assert_eq!(
+            run_at(entry, PROBE, &[]),
+            "1|2|3|function\n3 undefined true false"
+        );
+    }
+    assert_eq!(
+        run(PROBE),
+        "q is not defined|c is not defined|v is not defined|undefined\n\
+         undefined undefined false false"
+    );
+}
+
 #[test]
 fn eval_and_stdin_entry_points_report_their_own_names() {
     // `-e` and `-` are DIFFERENT entry points and Node names them differently.
