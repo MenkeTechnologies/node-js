@@ -40,7 +40,7 @@ const AsyncIteratorPrototype = Object.getPrototypeOf(
   Object.getPrototypeOf(async function* () {}).prototype);
 
 function createIterResult(value, done) {
-  return { done, value };
+  return { value, done };
 }
 
 function eventTargetAgnosticRemoveListener(emitter, name, listener, flags) {

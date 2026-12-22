@@ -436,8 +436,8 @@ fn once_wrap(target: &Value, event: &Value, f: &Value) -> Result<Value, String> 
 /// `removeListener(type, listener)`, ported from `lib/events.js`. A lone
 /// listener is matched by itself or its `.listener`, and the `removeListener`
 /// event is handed `list.listener || listener`; in a longer list the LAST
-/// match goes, and the event is handed `listener` exactly as passed — which
-/// is the wrapper when a once-wrapper removes itself.
+/// match goes, and the event is handed `listener.listener || listener` — the
+/// function a once-wrapper wraps, not the wrapper.
 fn remove_listener(recv: &Value, name: &str, event: Value, f: &Value) -> Result<(), String> {
     let list = listeners(recv, name);
     let removed = if list.len() == 1 {
@@ -462,8 +462,9 @@ fn remove_listener(recv: &Value, name: &str, event: Value, f: &Value) -> Result<
         }
         position.map(|i| {
             remove_at(recv, name, i);
-            f.clone()
+            original_listener(f)
         })
+        .transpose()?
     };
     // `removeListener` fires AFTER the removal, and only when one happened.
     if let Some(shown) = removed {

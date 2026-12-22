@@ -484,12 +484,9 @@ fn read_file_async(args: &[Value]) -> Result<Value, String> {
             // An ERROR OBJECT, as every error-first callback receives — see
             // `async_cb`; this path built its own and handed over a string.
             with_host(|h| {
-                // The ASYNC form names the path where the sync one does not:
-                // node's `fs.readFile(dir, cb)` reports `read '<dir>'` and
-                // `fs.readFileSync(dir)` reports a bare `read`. Measured, not
-                // assumed — the two really do differ.
+                // As in the sync form: the `read` fails, and it has no path.
                 let msg = if e.raw_os_error() == Some(libc::EISDIR) {
-                    err_str("read", &path, &e)
+                    err_str("read", "", &e)
                 } else {
                     err_str("readFile", &path, &e)
                 };

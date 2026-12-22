@@ -3328,14 +3328,14 @@ class ReadableStreamAsyncIteratorReadRequest {
 
   [kChunk](chunk) {
     this.current = undefined;
-    this.promise.resolve({ done: false, value: chunk });
+    this.promise.resolve({ value: chunk, done: false });
   }
 
   [kClose]() {
     this.current = undefined;
     this.done = true;
     readableStreamReaderGenericRelease(this.reader);
-    this.promise.resolve({ done: true, value: undefined });
+    this.promise.resolve({ value: undefined, done: true });
   }
 
   [kError](error) {
@@ -3351,7 +3351,7 @@ class ReadableStreamAsyncIteratorReadRequest {
 // promise allocations.
 function readableStreamAsyncIteratorNextSteps(state) {
   if (state.done)
-    return PromiseResolve({ done: true, value: undefined });
+    return PromiseResolve({ value: undefined, done: true });
 
   const reader = state.reader;
   if (reader[kState].stream === undefined) {
@@ -3369,7 +3369,7 @@ function readableStreamAsyncIteratorNextSteps(state) {
 // Not an async function either: the cancel path settles one microtask
 // after the cancel promise, exactly as `await` would.
 function readableStreamAsyncIteratorReturnSteps(state, value) {
-  const iterResult = { done: true, value };
+  const iterResult = { value, done: true };
   if (state.done)
     return PromiseResolve(iterResult);
   state.done = true;
@@ -3457,16 +3457,16 @@ class ReadableStreamAsyncIterator {
             readableStreamDefaultControllerPull(controller);
           }
 
-          return PromiseResolve({ done: false, value: chunk });
+          return PromiseResolve({ value: chunk, done: false });
         }
       } else if (controller[kState].queueTotalSize > 0) {
         // Byte controller with buffered data: same shape as above via
         // the queue-filled arm of the byte controller's pull steps.
         stream[kState].disturbed = true;
         return PromiseResolve({
-          done: false,
-
           value: readableByteStreamControllerDequeueChunk(controller),
+
+          done: false,
         });
       }
     }
@@ -3507,11 +3507,11 @@ class DefaultReadRequest {
   }
 
   [kChunk](value) {
-    this[kState].resolve({ done: false, value });
+    this[kState].resolve({ value, done: false });
   }
 
   [kClose]() {
-    this[kState].resolve({ done: true, value: undefined });
+    this[kState].resolve({ value: undefined, done: true });
   }
 
   [kError](error) {
@@ -3552,11 +3552,11 @@ class ReadIntoRequest {
   }
 
   [kChunk](value) {
-    this[kState].resolve({ done: false, value });
+    this[kState].resolve({ value, done: false });
   }
 
   [kClose](value) {
-    this[kState].resolve({ done: true, value });
+    this[kState].resolve({ value, done: true });
   }
 
   [kError](error) {
@@ -3625,7 +3625,7 @@ class ReadableStreamDefaultReader {
             readableStreamDefaultControllerPull(controller);
           }
 
-          return PromiseResolve({ done: false, value: chunk });
+          return PromiseResolve({ value: chunk, done: false });
         }
       } else if (controller[kState].queueTotalSize > 0) {
         // Byte controller with buffered data: mirror the queue-filled arm
@@ -3633,9 +3633,9 @@ class ReadableStreamDefaultReader {
         // the read request.
         stream[kState].disturbed = true;
         return PromiseResolve({
-          done: false,
-
           value: readableByteStreamControllerDequeueChunk(controller),
+
+          done: false,
         });
       }
     }
