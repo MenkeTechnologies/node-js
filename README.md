@@ -200,6 +200,10 @@ A working core, grown outward from the sibling frontends. Implemented end-to-end
   `primordials` and internals: promise-driven `start`/`pull`/`cancel`,
   backpressure, byte streams with BYOB readers, `tee`, and
   `pipeTo`/`pipeThrough` with their options are node's code.
+- Node's own streams run the same way: `stream`, `stream/promises`,
+  `stream/consumers`, `zlib`, the `fs` file streams, `crypto`'s hash and cipher
+  classes and `http.IncomingMessage` are node's `lib/` files, embedded under
+  `src/stdlib/nodelib/` over native handles, and cached as bytecode.
 - **ES modules** (ECMA-262 §16.2): static `import`/`export` in every form
   (default, named, string-named, namespace, `export *`, `export * as ns`,
   re-exports), **live bindings**, import cycles (a hoisted function of a module

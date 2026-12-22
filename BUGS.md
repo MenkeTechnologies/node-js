@@ -4,12 +4,13 @@
 Implemented natively (verified vs node v26): `assert`(+`/strict`), `buffer`,
 `child_process` (exec/spawnSync/execSync; `spawn` is sync-backed — the child
 runs to completion inside the call, then its events and output are delivered
-asynchronously — not a live streaming ChildProcess), `console`, `crypto` (hashes/hmac), `dns` (lookup/resolve
+asynchronously — not a live streaming ChildProcess), `console`, `crypto`, `dns` (lookup/resolve
 via std), `diagnostics_channel`, `events`, `fs`, `http`, `net`, `os`, `path`
 (+`/posix` +`/win32` — both flavors are a faithful port of Node's `lib/path.js`,
 differentially verified against the reference over a generated cross-product of
 every method × posix/win32), `perf_hooks`, `process`, `punycode`,
-`querystring`, `stream`,
+`querystring`, `stream` and `zlib` (node's own `lib/` files, embedded under
+`src/stdlib/nodelib/`; `zlib`'s ZIP archive API is left out),
 `string_decoder`, `timers`(+`/promises`), `tty`, `url` (both the WHATWG `URL`
 and the legacy `parse`/`format` API — the latter a faithful port of Node's
 `Url.prototype.parse`/`.format`, differentially verified against the reference
@@ -17,7 +18,7 @@ over a generated cross-product of inputs × `parseQueryString` ×
 `slashesDenoteHost`, dumping every `Url` field),
 `util`(+`/types`), `v8`
 (serialize = JSON, not V8 binary; heap stats are a shim), `async_hooks`
-(AsyncLocalStorage follows async work through async context frames; hooks are no-ops), `zlib`.
+(AsyncLocalStorage follows async work through async context frames; hooks are no-ops).
 
 `process.emitWarning` delivers on the next tick, as node's does: it writes to
 stderr in Node's format (`(node:PID) [CODE] Name: message`, plus the one-time
@@ -221,20 +222,18 @@ dynamic code. And `vm`'s contexts are not isolated (see `src/stdlib/vm.rs`).
 
 ## Native constructors: real prototypes and ES5 subclassing
 
-A native stdlib constructor (`StringDecoder`, `Hash`, `URLSearchParams`, …) has a
+A native stdlib constructor (`StringDecoder`, `Sign`, `URLSearchParams`, …) has a
 real `.prototype` object, built on first read from the same
 `stdlib::instance_method_lists` table a method *read* consults, so the prototype
 cannot advertise a name the dispatcher does not implement. `Ctor.prototype` used
 to read `undefined` for everything outside the hand-written `is_builtin_ctor`
-list. (`Hash` was in that sentence for a round while `instance_method_lists`
-listed only its twin `Hmac`, so `crypto.Hash.prototype` really did read
-`undefined` — the table now carries both, which is the whole point of building
-the prototype from it.)
+list.
 
 `NativeCtor.call(obj, …)` — ES5 "constructor stealing" — initializes `obj`
 instead of returning a fresh instance, but ONLY when `obj` already inherits from
 that constructor's prototype. Without that guard `Date.call(x)` and
 `Buffer.call(x)`, which in JS ignore `this`, would start mutating `x`.
+`EventEmitter.call(obj)` is the exception: node initializes any object with it.
 
 `Buffer.poolSize` (65536) is a DATA property rather than a method and was
 missing from both tables, so it read `undefined`; it is served from
@@ -607,14 +606,11 @@ legal; under `-e` it evaluates a Script, where the same `return` is a
 `SyntaxError`. node-js accepts a top-level `return` in both, so `node -e
 'return'` exits 0 here and 1 in Node.
 
-The same difference has a second, opposite face: node-js evaluates a FILE with
-Script semantics too, so a file's top-level `var` is a global here and a module
-local in Node. Measured on node v26.7.0 with
-`var mv = 1; console.log(new Function("return typeof mv")())`, a file prints
-`undefined` there and `number` here, while `node -e` with the same source prints
-`number` in both. Dynamically compiled source therefore sees an entry FILE's
-top-level bindings here and does not in Node. Closing it means running the entry
-file through the CommonJS wrapper, as Node does.
+A FILE's top-level bindings are its wrapper's locals, as in Node: `var mv = 1;
+console.log(new Function("return typeof mv")())` prints `undefined` from a file
+and `number` under `-e` (`parity-scripts/lang/50_entry_scope_shadowing.js`). One
+trace of the shared scope is left: under `-e`, a script-level `var` reads back
+`configurable: true` from its property descriptor, where Node says `false`.
 
 `err.stack` names the REAL call chain in V8's format, `file:line:column`
 included (see "Uncaught exceptions and stack frames" below), but none of
@@ -2819,12 +2815,11 @@ Still divergent, and why:
   (`examples/callbackerrors.js`, which chains its steps so the order is the
   call order on both). Fixing it means real async children, which the
   `child_process` module header already records as its limitation.
-- **`crypto.getHashes()` answers this runtime's four supported digests, not
-  OpenSSL's list.** Node reports what its OpenSSL build carries —
-  `RSA-MD5`, `RSA-RIPEMD160`, `RSA-SHA1`, … — which varies with the OpenSSL
-  version linked into the binary, so it is neither reproducible across machines
-  nor implementable without those digests. `createHash` supports md5, sha1,
-  sha256 and sha512, and the list says so.
+- **`crypto.getHashes()` and `getCiphers()` list what is implemented, not
+  OpenSSL's tables.** The digests are MD5, SHA-1, SHA-2, SHA-3, SHAKE, RIPEMD-160
+  and BLAKE2 under each of their OpenSSL names; the ciphers are AES in CBC, CTR,
+  ECB and GCM, and ChaCha20-Poly1305. `createHash('sm3')`, cSHAKE, and the CCM,
+  OCB, XTS, CFB and key-wrap modes are refused as unknown.
 - **`perf_hooks.performance` is a builtin NAMESPACE, not a `Performance`
   instance.** Its methods all answer correctly and `timeOrigin` is a number, but
   `performance.constructor.name` reads `Object` where node reads `Performance`,
@@ -2834,8 +2829,8 @@ Still divergent, and why:
   instance object to link.
 - **`Object.keys` of a native instance is missing node's INTERNAL own
   properties.** Node's own classes carry implementation state as own
-  properties — `_options` on a `Hash`, `_decoder` on a `Cipheriv`, `_events`
-  and `_writableState` on a `Sign` — and `Object.keys` and `JSON.stringify`
+  properties — `_events` and `_writableState` on a `Sign`, `_handle` on a
+  `net.Socket` — and `Object.keys` and `JSON.stringify`
   report them. This runtime has no equivalent state and does not invent any, so
   those lists are empty where node's are not. The PUBLIC surface agrees:
   everything node keeps on the prototype is on the prototype here too
@@ -3551,3 +3546,37 @@ instanceof http.Server` is `false` where node says `true`.
 `events.once` omits node's `kResistStopPropagation` listener flag: this
 EventTarget has no such option, so an `abort` listener installed by `once` on a
 signal is skipped by a `stopImmediatePropagation()` call made before it.
+
+## FIXED in round 28 — node's stream library and what is built on it, verified against node v26.15.1
+
+`stream`, `stream/promises`, `stream/consumers`, `zlib`, the `fs` file streams,
+`crypto`'s `Hash`/`Hmac`/`Cipheriv`/`Decipheriv` and `http.IncomingMessage` are
+node's own JavaScript over native handles. Each row is pinned by a case under
+`parity-scripts/`.
+
+| Case | node | was |
+|---|---|---|
+| `Readable.from(x).pipe(dest)`, backpressure, `finish`/`close` order, `compose`, the `map`/`filter`/`toArray` operators (`stdlib/35`, `50`, `53`) | `lib/internal/streams` | a native approximation: a second `pipe`, a late `push` and `finish` were lost |
+| `zlib` streams, trailing data, `flush`, `params`, dictionaries, Brotli and zstd (`stdlib/54`–`56`) | output as input arrives | one-shot codecs run at the end |
+| `fs.createReadStream` / `createWriteStream` (`stdlib/57`) | `Readable` / `Writable` subclasses | inert objects that `pipeline` refused |
+| `pipeline(file, createHash('sha256'))`, `cipher.update()` (`stdlib/58`) | a digest; each block as it completes | `ERR_MISSING_ARGS`; nothing until `final()` |
+| `aes-256-gcm`, `chacha20-poly1305`, `setAAD`, `getAuthTag`, `sha384`, `sha3-256`, `blake2b512`, … (`stdlib/58`) | supported | `Unknown cipher`, `Digest method not supported` |
+| `for await (const c of req)`, `req.pipe(res)`, `req.on('data')` after an `await` (`stdlib/61`) | the body | two TypeErrors; the body was lost |
+| a chunked request body, repeated `Cookie` headers, `setHeader('Set-Cookie', [a, b])`, `req.socket.remoteAddress` (`stdlib/61`) | decoded; joined with `; `; two lines; the peer | never delivered; the last one; `a,b`; `undefined` |
+| `get x() { Object.defineProperty(this, 'x', { value }) }` (`lang/53`) | the value from then on | the getter ran on every read |
+| a file's `const process = …`, `class URL {}` at top level (`lang/32`, `50`) | the module's own binding | replaced the global |
+| `static name = 1`, a static field over an inherited setter (`lang/51`, `52`) | defined | assigned: refused, or the setter ran |
+| `fs.statSync(p, { throwIfNoEntry: false })`, `for await (const e of dir)` (`stdlib/59`, `60`) | `undefined`; the entries | `ENOENT` thrown; not iterable |
+| `util.inspect` of a URL, Headers, Event, Blob or function with accessors (`stdlib/31`, `34`, `49`, `51`) | node's own inspect hooks | an approximation |
+| `fetch(u, { body: new URLSearchParams() })` (`stdlib/52`) | sends its `Content-Type` | no header |
+
+### Still open — found in round 28, not fixed
+
+| Case | node v26.15.1 | node-js |
+|---|---|---|
+| `events.on` and web-stream iterator results; the listener `'removeListener'` gets for a once-wrapper; the message of an async `readFile` of a directory | `{ value, done }`; the wrapped function; no path | the answers of the node that recorded `tests/data/parity_expected.txt`: `{ done, value }`; the wrapper; the path |
+| `spawn('cat').stdin.write('a')`, output before the child exits | live pipes | `child.stdin` is `undefined`; the child has already run to completion |
+| `res.write()` before `res.end()`; `net.Socket` in `pipeline` | sent as written; a Duplex | buffered until `end()`; a native emitter |
+| `fs.watch(dir)` | an FSWatcher | `fs.watch is not a function` |
+| `fs.globSync(p, { cwd, exclude })`, `{a,b}`, `[ab]` | minimatch | `*`, `?` and `**` only, always from the working directory |
+| `crypto.subtle.importKey`, `encrypt`, `sign`, `deriveBits`, … | supported | `is not a function`; only `digest` exists |
