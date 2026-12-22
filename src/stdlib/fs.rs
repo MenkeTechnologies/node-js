@@ -1745,6 +1745,14 @@ fn stat_impl(op: &str, args: &[Value], follow: bool) -> Result<Value, String> {
             let bigint = bigint_opt(args);
             Ok(with_host(|h| build_stats(h, &md, bigint)))
         }
+        // `throwIfNoEntry: false`, which the asynchronous `lstat` does not take.
+        Err(e)
+            if op != "lstat"
+                && matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR))
+                && stat_option(args, "throwIfNoEntry") == Value::Bool(false) =>
+        {
+            Ok(Value::Undef)
+        }
         Err(e) => Err(err_str(op, &path, &e)),
     }
 }
@@ -1772,12 +1780,17 @@ fn statfs_impl(args: &[Value]) -> Result<Value, String> {
 /// Build a full `fs.Stats` object from `Metadata` (unix fields via `MetadataExt`).
 /// Whether a stat call's options ask for `BigIntStats` (`{ bigint: true }`).
 fn bigint_opt(args: &[Value]) -> bool {
+    let v = stat_option(args, "bigint");
+    with_host(|h| h.truthy(&v))
+}
+
+/// Member `name` of the options object after the path.
+fn stat_option(args: &[Value], name: &str) -> Value {
     match args.get(1) {
         Some(o) if !is_fn(o) && with_host(|h| h.type_of(o)) == "object" => {
-            let v = crate::builtins::get_property(o, "bigint").unwrap_or(Value::Undef);
-            with_host(|h| h.truthy(&v))
+            crate::builtins::get_property(o, name).unwrap_or(Value::Undef)
         }
-        _ => false,
+        _ => Value::Undef,
     }
 }
 
