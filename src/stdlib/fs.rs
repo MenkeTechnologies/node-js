@@ -2092,11 +2092,47 @@ fn type_test(recv: &Value, method: &str, what: &str) -> Result<Value, String> {
     }
 }
 
-pub const DIR_METHODS: &[&str] = &["read", "readSync", "close", "closeSync"];
+pub const DIR_METHODS: &[&str] = &[
+    "read",
+    "readSync",
+    "close",
+    "closeSync",
+    "entries",
+    "@@asyncIterator",
+];
 
 /// `fs.Dir` method dispatch (tag `Dir`); `path` is a plain data property.
 pub fn dir_call(recv: &Value, method: &str, args: Vec<Value>) -> Result<Value, String> {
+    if method != "entries" && method != "@@asyncIterator" && !dir_is_open(recv) {
+        let closed =
+            crate::host::coded_error("Error", "ERR_DIR_CLOSED", "Directory handle was closed");
+        // Only the promise forms report it through their result.
+        if matches!(method, "read" | "close") && args.first().is_none_or(|c| !is_fn(c)) {
+            return Ok(super::fetch::settled(Err(closed)));
+        }
+        return Err(closed);
+    }
+    if matches!(method, "close" | "closeSync") {
+        with_host(|h| {
+            if let Some(JsObj::Object(p)) = h.get_mut(recv) {
+                p.insert("@@closed".into(), Value::Bool(true));
+            }
+        });
+    }
     match method {
+        // `Dir.prototype.entries`, which is also its `[Symbol.asyncIterator]`.
+        "entries" | "@@asyncIterator" => {
+            let entries = crate::eval_internal(
+                "(async function* entries() {
+                  try {
+                    for (let e; (e = await this.read()) !== null;) yield e;
+                  } finally {
+                    await this.close();
+                  }
+                })",
+            )?;
+            crate::host::invoke(&entries, Vec::new(), Some(recv.clone()))
+        }
         "readSync" => Ok(dir_next(recv)),
         "read" => {
             let v = dir_next(recv);
@@ -2126,6 +2162,10 @@ pub fn dir_call(recv: &Value, method: &str, args: Vec<Value>) -> Result<Value, S
             "dir.{method} is not a function"
         ))),
     }
+}
+
+fn dir_is_open(recv: &Value) -> bool {
+    with_host(|h| !matches!(h.get(recv), Some(JsObj::Object(p)) if p.contains_key("@@closed")))
 }
 
 /// Advance the `Dir` cursor and return the next `Dirent`, or `null` when drained.

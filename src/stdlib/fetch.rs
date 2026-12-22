@@ -128,7 +128,7 @@ fn set_prop(recv: &Value, key: &str, val: Value) {
 /// Wrap a synchronous outcome in an already-settled Promise. Same shape as
 /// `fs/promises`: the body of a fetched `Response` is already in memory, so
 /// `text()`/`json()` have nothing to wait for.
-fn settled(result: Result<Value, String>) -> Value {
+pub fn settled(result: Result<Value, String>) -> Value {
     let p = with_host(|h| h.new_promise());
     let id = with_host(|h| h.promise_id(&p).unwrap_or(0));
     match result {
