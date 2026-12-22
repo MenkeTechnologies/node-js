@@ -1057,7 +1057,6 @@ pub fn instance_method_lists(tag: &str) -> (&'static [&'static str], &'static [&
             "end",
             "flushHeaders",
         ],
-        "IncomingMessage" => &["pause", "resume", "setEncoding", "destroy"],
         "Buffer" => buffer::INSTANCE_METHODS,
         "DataView" => typedarray::DATAVIEW_METHODS,
         "ArrayBuffer" => &["slice", "resize", "transfer", "transferToFixedLength"],
@@ -1181,7 +1180,6 @@ pub fn instance_method_lists(tag: &str) -> (&'static [&'static str], &'static [&
         "Server"
             | "Socket"
             | "ServerResponse"
-            | "IncomingMessage"
             | "EventEmitter"
             | "UdpSocket"
             | "Worker"
@@ -1289,7 +1287,7 @@ pub fn instance_call(
         "Dirent" => fs::dirent_call(recv, method),
         "Dir" => fs::dir_call(recv, method, args),
         "Server" | "Socket" | "BlockList" => net::instance_call(tag, recv, method, args),
-        "IncomingMessage" | "ServerResponse" | "ClientRequest" | "Agent" => {
+        "ServerResponse" | "ClientRequest" | "Agent" => {
             http::instance_call(tag, recv, method, args)
         }
         "Sign" | "Verify" => crypto::sign_verify_instance_call(tag, recv, method, &args),

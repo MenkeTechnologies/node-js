@@ -145,7 +145,7 @@ struct ResState {
     head: bool,
     status: u16,
     message: Option<String>,
-    headers: Vec<(String, String)>,
+    headers: Vec<(String, Value)>,
     body: Vec<u8>,
 }
 
@@ -232,7 +232,7 @@ pub fn drop_conn(sock_id: u64) {
 
 /// Feed decrypted bytes into the https request parser. No-op for a socket that is
 /// not an https connection. Runs on the main thread.
-pub fn feed(sock_id: u64, _socket: &Value, bytes: &[u8]) -> Result<(), String> {
+pub fn feed(sock_id: u64, socket: &Value, bytes: &[u8]) -> Result<(), String> {
     let is_https = CONNS.with(|c| c.borrow().contains_key(&sock_id));
     if !is_https {
         return Ok(());
@@ -249,7 +249,7 @@ pub fn feed(sock_id: u64, _socket: &Value, bytes: &[u8]) -> Result<(), String> {
         let (listener, parsed) = CONNS.with(|c| {
             let mut c = c.borrow_mut();
             let conn = c.get_mut(&sock_id).unwrap();
-            match parse_request(&conn.buf) {
+            match super::http::parse_request(&conn.buf) {
                 Some((req, consumed)) => {
                     conn.buf.drain(..consumed);
                     (conn.listener.clone(), Some(req))
@@ -259,121 +259,14 @@ pub fn feed(sock_id: u64, _socket: &Value, bytes: &[u8]) -> Result<(), String> {
         });
         let Some(parsed) = parsed else { break };
 
-        let req = build_incoming(&parsed);
+        let req = super::http::incoming_request(socket, &parsed)?;
         let res = build_response(sock_id, parsed.method.eq_ignore_ascii_case("HEAD"));
         if with_host(|h| crate::host::is_callable(h, &listener)) {
             invoke(&listener, vec![req.clone(), res], None)?;
         }
-        // A listener that called `req.setEncoding(enc)` gets a decoded string
-        // chunk instead of a Buffer, matching Node's Readable — and matching
-        // `http::feed`, which has done this all along. Without it
-        // `setEncoding` was accepted over TLS and then ignored: the same
-        // handler saw a string over http and a Buffer over https.
-        if !parsed.body.is_empty() {
-            let encoding = with_host(|h| match h.get(&req) {
-                Some(JsObj::Object(p)) => p.get("@@encoding").map(|v| h.str_of(v)),
-                _ => None,
-            });
-            let chunk = match encoding {
-                Some(enc) => with_host(|h| {
-                    let s = super::buffer::encode_bytes(&parsed.body, &enc);
-                    h.new_str(s)
-                }),
-                None => super::buffer::from_bytes(&parsed.body),
-            };
-            super::events::instance_call(
-                &req,
-                "emit",
-                vec![with_host(|h| h.new_str("data")), chunk],
-            )?;
-        }
-        super::events::instance_call(&req, "emit", vec![with_host(|h| h.new_str("end"))])?;
+        super::http::complete_message(&req, &parsed.body)?;
     }
     Ok(())
-}
-
-/// A fully parsed HTTP request. (Mirror of `http::ParsedReq`.)
-struct ParsedReq {
-    method: String,
-    url: String,
-    http_version: String,
-    headers: Vec<(String, String)>,
-    body: Vec<u8>,
-}
-
-/// Parse one complete request from `buf`, or `None` if more bytes are needed.
-/// (Mirror of `http::parse_request`.)
-fn parse_request(buf: &[u8]) -> Option<(ParsedReq, usize)> {
-    let head_end = find_subslice(buf, b"\r\n\r\n")?;
-    let head = &buf[..head_end];
-    let body_start = head_end + 4;
-
-    let head_str = String::from_utf8_lossy(head);
-    let mut lines = head_str.split("\r\n");
-    let request_line = lines.next()?;
-    let mut parts = request_line.split(' ');
-    let method = parts.next()?.to_string();
-    let url = parts.next()?.to_string();
-    let version = parts.next().unwrap_or("HTTP/1.1");
-    let http_version = version.strip_prefix("HTTP/").unwrap_or("1.1").to_string();
-
-    let mut headers: Vec<(String, String)> = Vec::new();
-    let mut content_length = 0usize;
-    for line in lines {
-        if line.is_empty() {
-            continue;
-        }
-        if let Some((k, v)) = line.split_once(':') {
-            let name = k.trim().to_ascii_lowercase();
-            let value = v.trim().to_string();
-            if name == "content-length" {
-                content_length = value.parse().unwrap_or(0);
-            }
-            headers.push((name, value));
-        }
-    }
-    if buf.len() < body_start + content_length {
-        return None;
-    }
-    let body = buf[body_start..body_start + content_length].to_vec();
-    Some((
-        ParsedReq {
-            method,
-            url,
-            http_version,
-            headers,
-            body,
-        },
-        body_start + content_length,
-    ))
-}
-
-fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack.windows(needle.len()).position(|w| w == needle)
-}
-
-fn build_incoming(req: &ParsedReq) -> Value {
-    let headers_obj = with_host(|h| {
-        let mut m = IndexMap::new();
-        for (k, v) in &req.headers {
-            m.insert(k.clone(), h.new_str(v.clone()));
-        }
-        h.new_object(m)
-    });
-    let mut extra = IndexMap::new();
-    extra.insert(
-        "method".into(),
-        with_host(|h| h.new_str(req.method.clone())),
-    );
-    extra.insert("url".into(), with_host(|h| h.new_str(req.url.clone())));
-    extra.insert(
-        "httpVersion".into(),
-        with_host(|h| h.new_str(req.http_version.clone())),
-    );
-    extra.insert("headers".into(), headers_obj);
-    // Reuse http's IncomingMessage tag: only its EventEmitter surface is used, and
-    // that routes through `http::instance_call` → `events`.
-    super::tls::new_emitter_object("IncomingMessage", extra)
 }
 
 fn build_response(sock_id: u64, head: bool) -> Value {
@@ -443,13 +336,15 @@ fn response_call(res: &Value, method: &str, args: Vec<Value>) -> Result<Value, S
                     headers_arg = Some(a.clone());
                 }
             }
-            let header_pairs = headers_arg.map(|h| object_pairs(&h)).unwrap_or_default();
+            let header_pairs = headers_arg
+                .map(|h| super::http::header_values(&h))
+                .unwrap_or_default();
             RESPONSES.with(|r| {
                 if let Some(st) = r.borrow_mut().get_mut(&resid) {
                     st.status = status;
                     st.message = message;
                     for (k, v) in header_pairs {
-                        upsert_header(&mut st.headers, &k, v);
+                        super::http::set_header(&mut st.headers, &k, v);
                     }
                 }
             });
@@ -458,10 +353,10 @@ fn response_call(res: &Value, method: &str, args: Vec<Value>) -> Result<Value, S
         }
         "setHeader" => {
             let k = with_host(|h| h.str_of(&args.first().cloned().unwrap_or(Value::Undef)));
-            let v = with_host(|h| h.str_of(&args.get(1).cloned().unwrap_or(Value::Undef)));
+            let v = args.get(1).cloned().unwrap_or(Value::Undef);
             RESPONSES.with(|r| {
                 if let Some(st) = r.borrow_mut().get_mut(&resid) {
-                    upsert_header(&mut st.headers, &k, v);
+                    super::http::set_header(&mut st.headers, &k, v);
                 }
             });
             Ok(Value::Undef)
@@ -477,9 +372,7 @@ fn response_call(res: &Value, method: &str, args: Vec<Value>) -> Result<Value, S
                         .map(|(_, v)| v.clone())
                 })
             });
-            Ok(val
-                .map(|v| with_host(|h| h.new_str(v)))
-                .unwrap_or(Value::Undef))
+            Ok(val.unwrap_or(Value::Undef))
         }
         "removeHeader" => {
             let k = with_host(|h| h.str_of(&args.first().cloned().unwrap_or(Value::Undef)));
@@ -536,7 +429,7 @@ fn response_call(res: &Value, method: &str, args: Vec<Value>) -> Result<Value, S
             Ok(with_host(|h| {
                 let mut m = IndexMap::new();
                 for (k, v) in pairs {
-                    m.insert(k, h.new_str(v));
+                    m.insert(k, v);
                 }
                 h.new_object(m)
             }))
@@ -594,10 +487,15 @@ fn serialize_response(st: &mut ResState) -> Vec<u8> {
     let mut out = format!("HTTP/1.1 {} {}\r\n", st.status, reason).into_bytes();
     let has = |name: &str| st.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(name));
     let chunked = st.headers.iter().any(|(k, v)| {
-        k.eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lowercase().contains("chunked")
+        k.eq_ignore_ascii_case("transfer-encoding")
+            && with_host(|h| h.str_of(v))
+                .to_ascii_lowercase()
+                .contains("chunked")
     });
     for (k, v) in &st.headers {
-        out.extend_from_slice(format!("{k}: {v}\r\n").as_bytes());
+        for line in super::http::header_lines(v) {
+            out.extend_from_slice(format!("{k}: {line}\r\n").as_bytes());
+        }
     }
     if !chunked && !has("content-length") {
         out.extend_from_slice(format!("Content-Length: {}\r\n", st.body.len()).as_bytes());
@@ -1017,21 +915,8 @@ fn deliver_response(reqid: u64, raw: Vec<u8>) -> Result<(), String> {
     let _ = with_host(|h| h.io_sender()).send(Box::new(|| Ok(())));
     let Some(entry) = entry else { return Ok(()) };
 
-    let (status, message, http_version, headers, body) = parse_response(&raw);
-
-    let headers_obj = with_host(|h| {
-        let mut m = IndexMap::new();
-        for (k, v) in &headers {
-            m.insert(k.clone(), h.new_str(v.clone()));
-        }
-        h.new_object(m)
-    });
-    let mut extra = IndexMap::new();
-    extra.insert("statusCode".into(), Value::Float(status as f64));
-    extra.insert("statusMessage".into(), with_host(|h| h.new_str(message)));
-    extra.insert("httpVersion".into(), with_host(|h| h.new_str(http_version)));
-    extra.insert("headers".into(), headers_obj);
-    let res = super::tls::new_emitter_object("IncomingMessage", extra);
+    let parsed = super::http::parse_raw_response(&raw);
+    let res = super::http::incoming_response(&parsed)?;
 
     // Fire `response` (the `cb` from `request`/`get` was registered as a listener).
     super::events::instance_call(
@@ -1039,12 +924,7 @@ fn deliver_response(reqid: u64, raw: Vec<u8>) -> Result<(), String> {
         "emit",
         vec![with_host(|h| h.new_str("response")), res.clone()],
     )?;
-    if !body.is_empty() {
-        let chunk = super::buffer::from_bytes(&body);
-        super::events::instance_call(&res, "emit", vec![with_host(|h| h.new_str("data")), chunk])?;
-    }
-    super::events::instance_call(&res, "emit", vec![with_host(|h| h.new_str("end"))])?;
-    Ok(())
+    super::http::complete_message(&res, &parsed.body)
 }
 
 fn deliver_error(reqid: u64, msg: String) -> Result<(), String> {
@@ -1064,70 +944,4 @@ fn deliver_error(reqid: u64, msg: String) -> Result<(), String> {
         )?;
     }
     Ok(())
-}
-
-/// Parse a raw HTTP/1.1 response into `(status, message, version, headers, body)`.
-/// Handles `Transfer-Encoding: chunked` and plain (Content-Length / to-EOF) bodies.
-fn parse_response(raw: &[u8]) -> (u16, String, String, Vec<(String, String)>, Vec<u8>) {
-    let head_end = find_subslice(raw, b"\r\n\r\n").unwrap_or(raw.len());
-    let head = String::from_utf8_lossy(&raw[..head_end]);
-    let body_start = (head_end + 4).min(raw.len());
-    let mut lines = head.split("\r\n");
-    let status_line = lines.next().unwrap_or("");
-    let mut sp = status_line.splitn(3, ' ');
-    let version = sp
-        .next()
-        .unwrap_or("HTTP/1.1")
-        .strip_prefix("HTTP/")
-        .unwrap_or("1.1")
-        .to_string();
-    let status = sp.next().and_then(|s| s.parse::<u16>().ok()).unwrap_or(0);
-    let message = sp.next().unwrap_or("").to_string();
-
-    let mut headers: Vec<(String, String)> = Vec::new();
-    let mut chunked = false;
-    for line in lines {
-        if line.is_empty() {
-            continue;
-        }
-        if let Some((k, v)) = line.split_once(':') {
-            let name = k.trim().to_ascii_lowercase();
-            let value = v.trim().to_string();
-            if name == "transfer-encoding" && value.to_ascii_lowercase().contains("chunked") {
-                chunked = true;
-            }
-            headers.push((name, value));
-        }
-    }
-    let raw_body = &raw[body_start..];
-    let body = if chunked {
-        decode_chunked(raw_body)
-    } else {
-        raw_body.to_vec()
-    };
-    (status, message, version, headers, body)
-}
-
-/// Decode an HTTP/1.1 chunked body (best-effort; stops at the terminating 0-chunk
-/// or when the input is exhausted).
-fn decode_chunked(mut data: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    while let Some(nl) = find_subslice(data, b"\r\n") {
-        let size_line = String::from_utf8_lossy(&data[..nl]);
-        let size_hex = size_line.split(';').next().unwrap_or("").trim();
-        let size = usize::from_str_radix(size_hex, 16).unwrap_or(0);
-        if size == 0 {
-            break;
-        }
-        let chunk_start = nl + 2;
-        let chunk_end = (chunk_start + size).min(data.len());
-        out.extend_from_slice(&data[chunk_start..chunk_end]);
-        // Advance past the chunk and its trailing CRLF.
-        let next = chunk_end + 2;
-        if next >= data.len() {
-            break;
-        }
-        data = &data[next..];
-    }
-    out
 }

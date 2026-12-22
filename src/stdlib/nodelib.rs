@@ -36,6 +36,14 @@ const FILES: &[(&str, &str)] = &[
         include_str!("nodelib/internal/fs/streams.js"),
     ),
     (
+        "internal/http/incoming",
+        include_str!("nodelib/internal/http/incoming.js"),
+    ),
+    (
+        "internal/http/message",
+        include_str!("nodelib/internal/http/message.js"),
+    ),
+    (
         "internal/streams/add-abort-signal",
         include_str!("nodelib/internal/streams/add-abort-signal.js"),
     ),

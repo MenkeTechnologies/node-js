@@ -2473,7 +2473,6 @@ fn is_builtin_ctor(name: &str) -> bool {
             | "FinalizationRegistry"
             | "TextEncoder"
             | "TextDecoder"
-            | "IncomingMessage"
             | "ServerResponse"
             | "EventEmitter"
             | "Buffer"

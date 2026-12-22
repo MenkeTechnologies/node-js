@@ -99,9 +99,9 @@ pub fn constant(name: &str) -> Option<Value> {
         // The request/response constructors express augments
         // (`Object.create(http.IncomingMessage.prototype)`): exposed as builtin
         // ctor namespaces so `.prototype` resolves.
-        "IncomingMessage" => Some(with_host(|h| {
-            h.alloc(JsObj::Builtin("IncomingMessage".into()))
-        })),
+        "IncomingMessage" => {
+            super::nodelib::member("internal/http/incoming", "IncomingMessage").ok()
+        }
         "ServerResponse" => Some(with_host(|h| {
             h.alloc(JsObj::Builtin("ServerResponse".into()))
         })),
@@ -212,7 +212,7 @@ struct ResState {
     message: Option<String>,
     /// Response headers in insertion order; name kept as given, matched
     /// case-insensitively.
-    headers: Vec<(String, String)>,
+    headers: Vec<(String, Value)>,
     /// Accumulated body bytes (`write`/`end`).
     body: Vec<u8>,
 }
@@ -407,55 +407,29 @@ pub fn feed(sock_id: u64, _socket: &Value, bytes: &[u8]) -> Result<(), String> {
         });
         let Some(parsed) = parsed else { break };
 
-        let req = build_incoming(&parsed);
+        let req = incoming_request(&socket, &parsed)?;
         let res = build_response(sock_id, parsed.method.eq_ignore_ascii_case("HEAD"));
         if with_host(|h| crate::host::is_callable(h, &listener)) {
             invoke(&listener, vec![req.clone(), res], None)?;
         }
-        // Body streaming: emit any request body then `end` for downstream readers.
-        // A listener that called `req.setEncoding(enc)` gets a decoded string
-        // chunk instead of a Buffer, matching Node's Readable.
-        if !parsed.body.is_empty() {
-            let encoding = with_host(|h| match h.get(&req) {
-                Some(JsObj::Object(p)) => p.get("@@encoding").map(|v| h.str_of(v)),
-                _ => None,
-            });
-            let chunk = match encoding {
-                Some(enc) => with_host(|h| {
-                    let s = super::buffer::encode_bytes(&parsed.body, &enc);
-                    h.new_str(s)
-                }),
-                None => super::buffer::from_bytes(&parsed.body),
-            };
-            super::events::instance_call(
-                &req,
-                "emit",
-                vec![with_host(|h| h.new_str("data")), chunk],
-            )?;
-        }
-        super::events::instance_call(&req, "emit", vec![with_host(|h| h.new_str("end"))])?;
-        let _ = socket; // (kept for future keep-alive bookkeeping)
+        complete_message(&req, &parsed.body)?;
     }
     Ok(())
 }
 
 /// A fully parsed HTTP request.
-struct ParsedReq {
-    method: String,
+pub(super) struct ParsedReq {
+    pub method: String,
     url: String,
     http_version: String,
-    /// Lowercased header name → value (last wins, like Node for simple headers).
-    headers: Vec<(String, String)>,
-    /// The same headers in WIRE order and case, for `rawHeaders`. The lowered
-    /// map cannot express either, so a caller needing the original casing or a
-    /// repeated header has nothing to read without it.
+    /// The headers in wire order and case.
     raw_headers: Vec<(String, String)>,
-    body: Vec<u8>,
+    pub body: Vec<u8>,
 }
 
 /// Try to parse one complete request from `buf`. Returns the request and the
 /// number of bytes consumed, or `None` if more bytes are needed.
-fn parse_request(buf: &[u8]) -> Option<(ParsedReq, usize)> {
+pub(super) fn parse_request(buf: &[u8]) -> Option<(ParsedReq, usize)> {
     // Header block ends at the first CRLFCRLF.
     let head_end = find_subslice(buf, b"\r\n\r\n")?;
     let head = &buf[..head_end];
@@ -470,9 +444,9 @@ fn parse_request(buf: &[u8]) -> Option<(ParsedReq, usize)> {
     let version = parts.next().unwrap_or("HTTP/1.1");
     let http_version = version.strip_prefix("HTTP/").unwrap_or("1.1").to_string();
 
-    let mut headers: Vec<(String, String)> = Vec::new();
     let mut raw_headers: Vec<(String, String)> = Vec::new();
     let mut content_length = 0usize;
+    let mut chunked = false;
     for line in lines {
         if line.is_empty() {
             continue;
@@ -482,27 +456,30 @@ fn parse_request(buf: &[u8]) -> Option<(ParsedReq, usize)> {
             let value = v.trim().to_string();
             if name == "content-length" {
                 content_length = value.parse().unwrap_or(0);
+            } else if name == "transfer-encoding" {
+                chunked = value.to_ascii_lowercase().contains("chunked");
             }
-            raw_headers.push((k.trim().to_string(), value.clone()));
-            headers.push((name, value));
+            raw_headers.push((k.trim().to_string(), value));
         }
     }
 
     // Need the full body before dispatching.
-    if buf.len() < body_start + content_length {
-        return None;
-    }
-    let body = buf[body_start..body_start + content_length].to_vec();
+    let rest = &buf[body_start..];
+    let (body, consumed) = if chunked {
+        let end = chunked_body_end(rest)?;
+        (decode_chunked(&rest[..end]), end)
+    } else {
+        (rest.get(..content_length)?.to_vec(), content_length)
+    };
     Some((
         ParsedReq {
             method,
             url,
             http_version,
-            headers,
             raw_headers,
             body,
         },
-        body_start + content_length,
+        body_start + consumed,
     ))
 }
 
@@ -524,57 +501,49 @@ fn flat_headers(pairs: &[(String, String)]) -> Value {
     })
 }
 
-fn build_incoming(req: &ParsedReq) -> Value {
-    let headers_obj = with_host(|h| {
+/// A request as node's own `IncomingMessage` (`internal/http/message.js`).
+pub(super) fn incoming_request(socket: &Value, req: &ParsedReq) -> Result<Value, String> {
+    let fields = with_host(|h| {
         let mut m = IndexMap::new();
-        for (k, v) in &req.headers {
-            m.insert(k.clone(), h.new_str(v.clone()));
-        }
+        m.insert("method".into(), h.new_str(req.method.clone()));
+        m.insert("url".into(), h.new_str(req.url.clone()));
         h.new_object(m)
     });
-    let mut extra = IndexMap::new();
-    extra.insert(
-        "method".into(),
-        with_host(|h| h.new_str(req.method.clone())),
-    );
-    extra.insert("url".into(), with_host(|h| h.new_str(req.url.clone())));
-    extra.insert(
-        "httpVersion".into(),
-        with_host(|h| h.new_str(req.http_version.clone())),
-    );
-    extra.insert("headers".into(), headers_obj);
-    extra.insert("rawHeaders".into(), flat_headers(&req.raw_headers));
-    super::net::new_emitter_object("IncomingMessage", extra)
+    open_message(socket.clone(), &req.http_version, &req.raw_headers, fields)
 }
 
-/// The Readable surface of `req`. node-js reads the whole request body off the
-/// socket BEFORE invoking the listener and then delivers it as a single `data`
-/// emit followed by `end` — so there is no partially-consumed stream to pause,
-/// resume or unpipe, and these really are complete rather than stubbed.
-/// `setEncoding` is the exception: it changes what the `data` chunk IS, so it
-/// records the encoding and `emit_body` decodes with it.
-fn incoming_call(recv: &Value, method: &str, args: Vec<Value>) -> Result<Value, String> {
-    match method {
-        // Nothing is piped anywhere (node-js has no `pipe` on `req`), and the
-        // body is already buffered, so these are no-ops that return `this` —
-        // which is exactly Node's contract for an already-drained readable.
-        "pause" | "resume" | "unpipe" | "destroy" => Ok(recv.clone()),
-        "isPaused" => Ok(Value::Bool(false)),
-        // Subsequent `data` chunks arrive as strings in this encoding.
-        "setEncoding" => {
-            let enc = super::arg_str(&args, 0);
-            with_host(|h| {
-                let v = h.new_str(enc);
-                if let Some(JsObj::Object(p)) = h.get_mut(recv) {
-                    p.insert("@@encoding".into(), v);
-                }
-            });
-            Ok(recv.clone())
-        }
-        _ => Err(crate::host::type_error(&format!(
-            "req.{method} is not a function"
-        ))),
-    }
+/// A response as node's own `IncomingMessage`. The native client keeps no
+/// socket object, so the message gets an unconnected one.
+pub(super) fn incoming_response(res: &ParsedRes) -> Result<Value, String> {
+    let fields = with_host(|h| {
+        let mut m = IndexMap::new();
+        m.insert("statusCode".into(), Value::Float(res.status as f64));
+        m.insert("statusMessage".into(), h.new_str(res.message.clone()));
+        h.new_object(m)
+    });
+    open_message(Value::Undef, &res.http_version, &res.raw_headers, fields)
+}
+
+fn open_message(
+    socket: Value,
+    version: &str,
+    raw_headers: &[(String, String)],
+    fields: Value,
+) -> Result<Value, String> {
+    let open = super::nodelib::member("internal/http/message", "open")?;
+    let version = with_host(|h| h.new_str(version));
+    let args = vec![socket, version, flat_headers(raw_headers), fields];
+    invoke(&open, args, None)
+}
+
+/// Push the body of `message`, if any, and its end.
+pub(super) fn complete_message(message: &Value, body: &[u8]) -> Result<(), String> {
+    let complete = super::nodelib::member("internal/http/message", "complete")?;
+    let body = match body {
+        [] => Value::Undef,
+        bytes => super::buffer::from_bytes(bytes),
+    };
+    invoke(&complete, vec![message.clone(), body], None).map(|_| ())
 }
 
 // ── ServerResponse (res) ─────────────────────────────────────────────────────
@@ -624,7 +593,6 @@ pub fn instance_call(
         return super::events::instance_call(recv, method, args);
     }
     match tag {
-        "IncomingMessage" => incoming_call(recv, method, args),
         "ServerResponse" => response_call(recv, method, args),
         "ClientRequest" => client_request_call(recv, method, args),
         // Minimal Agent: no live sockets to tear down.
@@ -664,13 +632,13 @@ fn response_call(res: &Value, method: &str, args: Vec<Value>) -> Result<Value, S
                     headers_arg = Some(a.clone());
                 }
             }
-            let header_pairs = headers_arg.map(|h| object_pairs(&h)).unwrap_or_default();
+            let header_pairs = headers_arg.map(|h| header_values(&h)).unwrap_or_default();
             RESPONSES.with(|r| {
                 if let Some(st) = r.borrow_mut().get_mut(&resid) {
                     st.status = status;
                     st.message = message;
                     for (k, v) in header_pairs {
-                        upsert_header(&mut st.headers, &k, v);
+                        set_header(&mut st.headers, &k, v);
                     }
                 }
             });
@@ -680,10 +648,10 @@ fn response_call(res: &Value, method: &str, args: Vec<Value>) -> Result<Value, S
         }
         "setHeader" => {
             let k = with_host(|h| h.str_of(&args.first().cloned().unwrap_or(Value::Undef)));
-            let v = with_host(|h| h.str_of(&args.get(1).cloned().unwrap_or(Value::Undef)));
+            let v = args.get(1).cloned().unwrap_or(Value::Undef);
             RESPONSES.with(|r| {
                 if let Some(st) = r.borrow_mut().get_mut(&resid) {
-                    upsert_header(&mut st.headers, &k, v);
+                    set_header(&mut st.headers, &k, v);
                 }
             });
             Ok(Value::Undef)
@@ -699,9 +667,7 @@ fn response_call(res: &Value, method: &str, args: Vec<Value>) -> Result<Value, S
                         .map(|(_, v)| v.clone())
                 })
             });
-            Ok(val
-                .map(|v| with_host(|h| h.new_str(v)))
-                .unwrap_or(Value::Undef))
+            Ok(val.unwrap_or(Value::Undef))
         }
         "removeHeader" => {
             let k = with_host(|h| h.str_of(&args.first().cloned().unwrap_or(Value::Undef)));
@@ -785,7 +751,7 @@ fn response_call(res: &Value, method: &str, args: Vec<Value>) -> Result<Value, S
             Ok(with_host(|h| {
                 let mut m = IndexMap::new();
                 for (k, v) in pairs {
-                    m.insert(k, h.new_str(v));
+                    m.insert(k, v);
                 }
                 h.new_object(m)
             }))
@@ -838,11 +804,16 @@ fn serialize_response(st: &mut ResState) -> Vec<u8> {
 
     let has = |name: &str| st.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(name));
     let chunked = st.headers.iter().any(|(k, v)| {
-        k.eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lowercase().contains("chunked")
+        k.eq_ignore_ascii_case("transfer-encoding")
+            && with_host(|h| h.str_of(v))
+                .to_ascii_lowercase()
+                .contains("chunked")
     });
 
     for (k, v) in &st.headers {
-        out.extend_from_slice(format!("{k}: {v}\r\n").as_bytes());
+        for line in header_lines(v) {
+            out.extend_from_slice(format!("{k}: {line}\r\n").as_bytes());
+        }
     }
     if !chunked && !has("content-length") {
         out.extend_from_slice(format!("Content-Length: {}\r\n", st.body.len()).as_bytes());
@@ -880,6 +851,42 @@ fn serialize_response(st: &mut ResState) -> Vec<u8> {
 }
 
 // ── helpers ──────────────────────────────────────────────────────────────────
+
+/// Insert or replace a response header, keeping the value the script gave:
+/// `getHeader` answers it back, and an array is one line per item.
+pub(super) fn set_header(headers: &mut Vec<(String, Value)>, name: &str, value: Value) {
+    match headers
+        .iter_mut()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+    {
+        Some(slot) => *slot = (name.to_string(), value),
+        None => headers.push((name.to_string(), value)),
+    }
+}
+
+/// The lines a response header's value takes on the wire.
+pub(super) fn header_lines(value: &Value) -> Vec<String> {
+    with_host(|h| match h.get(value) {
+        Some(JsObj::Array(items)) => items.iter().map(|v| h.str_of(v)).collect(),
+        _ => vec![h.str_of(value)],
+    })
+}
+
+/// The entries of `writeHead`'s headers: an object, or a flat name/value array.
+pub(super) fn header_values(headers: &Value) -> Vec<(String, Value)> {
+    with_host(|h| match h.get(headers) {
+        Some(JsObj::Object(p)) => p
+            .iter()
+            .filter(|(k, _)| !k.starts_with("@@") && !k.starts_with('#'))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
+        Some(JsObj::Array(flat)) => flat
+            .chunks_exact(2)
+            .map(|pair| (h.str_of(&pair[0]), pair[1].clone()))
+            .collect(),
+        _ => Vec::new(),
+    })
+}
 
 /// Insert or replace a header (case-insensitive name match), preserving order.
 fn upsert_header(headers: &mut Vec<(String, String)>, name: &str, value: String) {
@@ -1314,7 +1321,7 @@ pub(crate) fn response_is_complete(raw: &[u8], head_request: bool) -> bool {
     let body = &raw[head_end + 4..];
     // Chunked wins over Content-Length when both are present (RFC 9112 §6.3).
     if chunked {
-        return chunked_body_is_terminated(body);
+        return chunked_body_end(body).is_some();
     }
     match content_length {
         Some(n) => body.len() >= n,
@@ -1322,28 +1329,31 @@ pub(crate) fn response_is_complete(raw: &[u8], head_request: bool) -> bool {
     }
 }
 
-/// Whether a chunked body has reached its terminating zero-size chunk and the
-/// trailer section's closing CRLF.
-fn chunked_body_is_terminated(mut data: &[u8]) -> bool {
+/// Where a chunked body ends: past its zero-size chunk, the trailer lines and
+/// the blank line after them. `None` while any of that is still to come.
+fn chunked_body_end(data: &[u8]) -> Option<usize> {
+    let mut at = 0;
     loop {
-        let Some(nl) = find_subslice(data, b"\r\n") else {
-            return false;
-        };
-        let size_line = String::from_utf8_lossy(&data[..nl]);
-        let Ok(size) = usize::from_str_radix(size_line.split(';').next().unwrap_or("").trim(), 16)
-        else {
-            return false;
-        };
+        let line = at + find_subslice(&data[at..], b"\r\n")?;
+        let size_line = String::from_utf8_lossy(&data[at..line]);
+        let size = size_line.split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(size, 16).ok()?;
+        at = line + 2;
         if size == 0 {
-            // Trailer section (possibly empty) ends at the next blank line.
-            return find_subslice(&data[nl + 2..], b"\r\n").is_some();
+            break;
         }
-        // chunk-data + its trailing CRLF.
-        let consumed = nl + 2 + size + 2;
-        if data.len() < consumed {
-            return false;
+        // chunk-data and its trailing CRLF.
+        at = at.checked_add(size)?.checked_add(2)?;
+        if data.len() < at {
+            return None;
         }
-        data = &data[consumed..];
+    }
+    loop {
+        let line = find_subslice(&data[at..], b"\r\n")?;
+        at += line + 2;
+        if line == 0 {
+            return Some(at);
+        }
     }
 }
 
@@ -1355,46 +1365,15 @@ fn deliver_response(reqid: u64, raw: Vec<u8>) -> Result<(), String> {
     let _ = with_host(|h| h.io_sender()).send(Box::new(|| Ok(())));
     let Some(entry) = entry else { return Ok(()) };
 
-    let ParsedRes {
-        status,
-        message,
-        http_version,
-        headers,
-        raw_headers: raw_header_pairs,
-        body,
-    } = parse_raw_response(&raw);
-
-    let headers_obj = with_host(|h| {
-        let mut m = IndexMap::new();
-        for (k, v) in &headers {
-            m.insert(k.clone(), h.new_str(v.clone()));
-        }
-        h.new_object(m)
-    });
-    // `rawHeaders` is the flat name/value list in WIRE order and case, which
-    // `headers` (lower-cased and de-duplicated into an object) cannot express.
-    // It was absent entirely, so a caller needing the original casing or a
-    // repeated header had nothing to read.
-    let raw_headers = flat_headers(&raw_header_pairs);
-    let mut extra = IndexMap::new();
-    extra.insert("rawHeaders".into(), raw_headers);
-    extra.insert("statusCode".into(), Value::Float(status as f64));
-    extra.insert("statusMessage".into(), with_host(|h| h.new_str(message)));
-    extra.insert("httpVersion".into(), with_host(|h| h.new_str(http_version)));
-    extra.insert("headers".into(), headers_obj);
-    let res = super::net::new_emitter_object("IncomingMessage", extra);
+    let parsed = parse_raw_response(&raw);
+    let res = incoming_response(&parsed)?;
 
     super::events::instance_call(
         &entry.request,
         "emit",
         vec![with_host(|h| h.new_str("response")), res.clone()],
     )?;
-    if !body.is_empty() {
-        let chunk = super::buffer::from_bytes(&body);
-        super::events::instance_call(&res, "emit", vec![with_host(|h| h.new_str("data")), chunk])?;
-    }
-    super::events::instance_call(&res, "emit", vec![with_host(|h| h.new_str("end"))])?;
-    Ok(())
+    complete_message(&res, &parsed.body)
 }
 
 /// Emit `error` on the request when the exchange fails. Runs on the main thread.
@@ -1529,6 +1508,7 @@ fn status_text(code: u16) -> &'static str {
 #[cfg(test)]
 mod framing_tests {
     use super::{response_is_complete, serialize_response, ResState};
+    use crate::host::with_host;
 
     /// The shape `http.createServer` writes: `Content-Length` plus
     /// `Connection: keep-alive`, and no FIN. Reading to EOF deadlocked here.
@@ -1556,7 +1536,10 @@ mod framing_tests {
             head: false,
             status: 200,
             message: None,
-            headers: vec![("Transfer-Encoding".into(), "chunked".into())],
+            headers: vec![(
+                "Transfer-Encoding".into(),
+                with_host(|h| h.new_str("chunked")),
+            )],
             body: b"onetwo".to_vec(),
         };
         let wire = serialize_response(&mut st);
@@ -1584,7 +1567,10 @@ mod framing_tests {
             head: false,
             status: 200,
             message: None,
-            headers: vec![("Transfer-Encoding".into(), "chunked".into())],
+            headers: vec![(
+                "Transfer-Encoding".into(),
+                with_host(|h| h.new_str("chunked")),
+            )],
             body: Vec::new(),
         };
         let wire = serialize_response(&mut st);
@@ -1605,7 +1591,10 @@ mod framing_tests {
                 head,
                 status: 200,
                 message: None,
-                headers: vec![("Content-Type".into(), "text/plain".into())],
+                headers: vec![(
+                    "Content-Type".into(),
+                    with_host(|h| h.new_str("text/plain")),
+                )],
                 body: b"body-here".to_vec(),
             };
             serialize_response(&mut st)

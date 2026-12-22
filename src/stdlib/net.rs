@@ -308,9 +308,32 @@ fn socket_connect(socket: &Value, args: &[Value]) {
     });
 }
 
+/// A connected socket's `remoteAddress`, `remotePort`, `remoteFamily` and the
+/// `local…` three.
+fn endpoint_props(stream: &TcpStream) -> Vec<(String, Value)> {
+    let ends = [
+        ("remote", stream.peer_addr()),
+        ("local", stream.local_addr()),
+    ];
+    with_host(|h| {
+        ends.into_iter()
+            .filter_map(|(side, addr)| addr.ok().map(|a| (side, a)))
+            .flat_map(|(side, addr)| {
+                let family = if addr.is_ipv6() { "IPv6" } else { "IPv4" };
+                [
+                    (format!("{side}Address"), h.new_str(addr.ip().to_string())),
+                    (format!("{side}Port"), Value::Float(addr.port() as f64)),
+                    (format!("{side}Family"), h.new_str(family)),
+                ]
+            })
+            .collect()
+    })
+}
+
 /// Main-thread completion of a successful client connect: register the socket,
 /// spawn its reader (same loop the server side uses), then emit `connect`.
 fn on_connect(sock_id: u64, socket: Value, stream: TcpStream) -> Result<(), String> {
+    let endpoints = endpoint_props(&stream);
     let read_stream = match stream.try_clone() {
         Ok(s) => s,
         Err(_) => {
@@ -329,6 +352,9 @@ fn on_connect(sock_id: u64, socket: Value, stream: TcpStream) -> Result<(), Stri
         );
     });
     set_prop(&socket, "connecting", Value::Bool(false));
+    for (key, value) in endpoints {
+        set_prop(&socket, key.as_str(), value);
+    }
     // The reader gets its own handle registration via `on_socket_close`'s
     // `decr_handle`; the `incr` from `socket_connect` covers this socket's life.
     let tx = with_host(|h| h.io_sender());
@@ -811,6 +837,7 @@ fn on_connection(
     // before anyone reads or writes.
     let _ = stream.set_nonblocking(false);
 
+    let peer = endpoint_props(&stream);
     // Reader gets an independent handle; writes go through the original stream.
     let read_stream = match stream.try_clone() {
         Ok(s) => s,
@@ -821,6 +848,7 @@ fn on_connection(
     let sock_id = next_id();
     let mut extra = IndexMap::new();
     extra.insert("@@netid".into(), Value::Float(sock_id as f64));
+    extra.extend(peer);
     let socket = new_emitter_object("Socket", extra);
     NET.with(|s| {
         s.borrow_mut().sockets.insert(
