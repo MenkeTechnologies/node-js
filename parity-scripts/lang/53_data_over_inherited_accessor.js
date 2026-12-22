@@ -1,4 +1,5 @@
 // An own data property shadows an accessor further up the chain (memoizing getters).
+{
 const P = { get x() { return 'acc'; }, set x(v) {} };
 const a = Object.create(P); Object.defineProperty(a, 'x', { value: 1, writable: true, enumerable: true, configurable: true }); console.log(a.x);
 function F() {} Object.defineProperty(F.prototype, 'x', { get() { return 'acc'; }, configurable: true });
@@ -6,6 +7,7 @@ const b = new F(); Object.defineProperty(b, 'x', { value: 1 }); console.log(b.x)
 function G() {} Object.defineProperty(G.prototype, 'x', { get() { return 'acc'; }, set(v) { Object.defineProperty(this, 'x', { value: v, writable: true }); } });
 const c = new G(); c.x = 2; console.log(c.x); c.x = 3; console.log(c.x);
 class K { get x() { return 'acc'; } } const d = new K(); Object.defineProperty(d, 'x', { value: 1 }); console.log(d.x, d['x'], Reflect.get(d, 'x'), 'x' in d, { ...d }.x);
+}
 let n = 0;
 function L() {}
 Object.defineProperties(L.prototype, { x: { __proto__: null, configurable: true, enumerable: true,

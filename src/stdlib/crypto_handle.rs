@@ -34,8 +34,8 @@ pub const BINDING: &[&str] = &[
 ];
 
 enum Handle {
-    Hash(HashState),
-    Hmac { inner: HashState, outer: HashState },
+    Hash(Box<HashState>),
+    Hmac(Box<HmacState>),
     Cipher(Box<Cipher>),
 }
 
@@ -81,7 +81,7 @@ pub fn call(method: &str, args: &[Value]) -> Option<Result<Value, String>> {
             HashState::new(&arg_str(args, 0))
                 .ok_or_else(|| "Error: Digest method not supported".to_string())
                 .and_then(|state| state.with_output_length(length))
-                .map(|state| open(Handle::Hash(state)))
+                .map(|state| open(Handle::Hash(Box::new(state))))
         }
         // (algorithm, key) → id
         "hmacOpen" => {
@@ -99,7 +99,8 @@ pub fn call(method: &str, args: &[Value]) -> Option<Result<Value, String>> {
         // (id, data, encoding)
         "update" => data_bytes(args).map(|bytes| {
             with_handle(id, |h| match h {
-                Handle::Hash(state) | Handle::Hmac { inner: state, .. } => state.update(&bytes),
+                Handle::Hash(state) => state.update(&bytes),
+                Handle::Hmac(hmac) => hmac.inner.update(&bytes),
                 Handle::Cipher(_) => {}
             });
             Value::Undef
@@ -115,7 +116,8 @@ pub fn call(method: &str, args: &[Value]) -> Option<Result<Value, String>> {
             let handle = HANDLES.with(|c| c.borrow_mut().get_mut(id).and_then(Option::take));
             let out = match handle {
                 Some(Handle::Hash(state)) => state.finish(),
-                Some(Handle::Hmac { inner, mut outer }) => {
+                Some(Handle::Hmac(hmac)) => {
+                    let HmacState { inner, mut outer } = *hmac;
                     outer.update(&inner.finish());
                     outer.finish()
                 }
@@ -149,7 +151,7 @@ pub fn call(method: &str, args: &[Value]) -> Option<Result<Value, String>> {
                 Handle::Hash(state) => state
                     .clone()
                     .with_output_length(Some(length))
-                    .map(|s| *state = s),
+                    .map(|s| **state = s),
                 _ => Ok(()),
             })
             .unwrap_or(Ok(()))
@@ -254,6 +256,12 @@ pub struct HashState {
     length: usize,
 }
 
+/// An HMAC in progress: the outer digest waits for the inner one's result.
+struct HmacState {
+    inner: HashState,
+    outer: HashState,
+}
+
 #[derive(Clone)]
 enum Digest {
     Fixed(Box<dyn DynDigest>),
@@ -356,7 +364,7 @@ fn hmac(name: &str, key: &[u8]) -> Option<Handle> {
     let (mut inner, mut outer) = (state.clone(), state);
     inner.update(&pad.iter().map(|b| b ^ 0x36).collect::<Vec<_>>());
     outer.update(&pad.iter().map(|b| b ^ 0x5c).collect::<Vec<_>>());
-    Some(Handle::Hmac { inner, outer })
+    Some(Handle::Hmac(Box::new(HmacState { inner, outer })))
 }
 
 // ── ciphers ──────────────────────────────────────────────────────────────────
@@ -682,7 +690,7 @@ impl Cipher {
         if let Some(n) = tag_len.filter(|n| gcm && !gcm_tag_len(*n)) {
             return Err(bad_tag_len(n));
         }
-        let aes = || Aes::new(&key).ok_or_else(|| invalid_state());
+        let aes = || Aes::new(&key).ok_or_else(invalid_state);
         let iv_block = || -> Block { std::array::from_fn(|i| iv[i]) };
         let mode = if gcm {
             gcm_mode(aes()?, &iv)

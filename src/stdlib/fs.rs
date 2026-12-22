@@ -2107,7 +2107,7 @@ pub fn dir_call(recv: &Value, method: &str, args: Vec<Value>) -> Result<Value, S
         let closed =
             crate::host::coded_error("Error", "ERR_DIR_CLOSED", "Directory handle was closed");
         // Only the promise forms report it through their result.
-        if matches!(method, "read" | "close") && args.first().is_none_or(|c| !is_fn(c)) {
+        if matches!(method, "read" | "close") && !args.first().is_some_and(is_fn) {
             return Ok(super::fetch::settled(Err(closed)));
         }
         return Err(closed);
