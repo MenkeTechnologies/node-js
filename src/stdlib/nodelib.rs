@@ -168,6 +168,11 @@ pub fn require(id: &str) -> Result<Value, String> {
                     .iter()
                     .map(|b| (b.to_string(), h.alloc(JsObj::Builtin(b.to_string()))))
                     .collect::<IndexMap<_, _>>();
+                let mut bindings = bindings;
+                bindings.insert(
+                    "file_handle".into(),
+                    h.alloc(JsObj::Builtin("nodelib.@@fileHandle".into())),
+                );
                 args.push(h.new_object(bindings));
                 args
             });
@@ -218,6 +223,7 @@ pub fn member(id: &str, name: &str) -> Result<Value, String> {
 /// The host hooks `bootstrap.js` is handed.
 pub const METHODS: &[&str] = &[
     "@@compile",
+    "@@fileHandle",
     "@@headersEntries",
     "@@require",
     "@@webInternal",
@@ -227,6 +233,7 @@ pub fn call(method: &str, args: &[Value]) -> Option<Result<Value, String>> {
     let id = super::arg_str(args, 0);
     Some(match method {
         "@@compile" => compile(&id),
+        "@@fileHandle" => super::fs_promises::file_handle_module(),
         "@@require" => crate::module::require(&id, std::path::Path::new("/"), ""),
         "@@headersEntries" => Ok(super::fetch::headers_entries_object(
             args.first().unwrap_or(&Value::Undef),

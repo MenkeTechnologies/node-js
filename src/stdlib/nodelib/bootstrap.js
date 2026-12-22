@@ -137,6 +137,8 @@ function requireBuiltin(id) {
 const bindingLoaders = {
   __proto__: null,
   zlib: () => requireBuiltin('internal_binding/zlib'),
+  // Only `windowsHandle` reaches it, which `isWindows` refuses first.
+  fs: () => ({ __proto__: null }),
   constants() {
     const os = publicRequire('os').constants;
     return {
@@ -236,6 +238,7 @@ E('ERR_STREAM_PUSH_AFTER_EOF', 'stream.push() after EOF', Error);
 E('ERR_STREAM_UNABLE_TO_PIPE', 'Cannot pipe to a closed or destroyed stream', Error);
 E('ERR_STREAM_UNSHIFT_AFTER_END_EVENT', 'stream.unshift() after end event', Error);
 E('ERR_STREAM_WRITE_AFTER_END', 'write after end', Error, TypeError);
+E('ERR_SYSTEM_ERROR', 'A system error occurred: %s', Error);
 E('ERR_TRAILING_JUNK_AFTER_STREAM_END',
   'Trailing junk found after the end of the compressed stream', TypeError);
 E('ERR_UNKNOWN_ENCODING', 'Unknown encoding: %s', TypeError);
@@ -504,6 +507,53 @@ builtins['internal/buffer'] = () => {
     FastBuffer: function FastBuffer(source, byteOffset, length) {
       return typeof source === 'object' ?
         Buffer.from(source, byteOffset, length) : Buffer.alloc(source ?? 0);
+    },
+  };
+};
+
+// ── internal/fs ─────────────────────────────────────────────────────────────
+
+builtins['internal/fs/promises'] = () => {
+  const { FileHandle, kRef, kUnref } = bindings.file_handle();
+  return { FileHandle, kRef, kUnref };
+};
+
+builtins['internal/fs/utils'] = () => {
+  const { Buffer } = publicRequire('buffer');
+  const { validateAbortSignal, validateInt32 } = requireBuiltin('internal/validators');
+  return {
+    copyObject(source) {
+      const target = {};
+      for (const key in source) target[key] = source[key];
+      return target;
+    },
+    getOptions(options, defaultOptions = {}) {
+      if (options == null || typeof options === 'function') return defaultOptions;
+      if (typeof options === 'string') {
+        options = { ...defaultOptions, encoding: options };
+      } else if (typeof options !== 'object') {
+        throw new codes.ERR_INVALID_ARG_TYPE('options', ['string', 'Object'], options);
+      }
+      const { encoding } = options;
+      if (encoding && encoding !== 'buffer' && !Buffer.isEncoding(encoding)) {
+        throw new codes.ERR_INVALID_ARG_VALUE('encoding', encoding, 'is invalid encoding');
+      }
+      if (options.signal !== undefined) validateAbortSignal(options.signal, 'options.signal');
+      return options;
+    },
+    getValidatedFd(fd, propName = 'fd') {
+      if (Object.is(fd, -0)) return 0;
+      validateInt32(fd, propName, 0);
+      return fd;
+    },
+    validatePath(path, propName = 'path') {
+      if (typeof path !== 'string' && !(path instanceof Uint8Array)) {
+        throw new codes.ERR_INVALID_ARG_TYPE(propName, ['string', 'Buffer', 'URL'], path);
+      }
+      if (path.includes(typeof path === 'string' ? '\u0000' : 0)) {
+        throw new codes.ERR_INVALID_ARG_VALUE(
+          propName, path, 'must be a string, Uint8Array, or URL without null bytes');
+      }
     },
   };
 };

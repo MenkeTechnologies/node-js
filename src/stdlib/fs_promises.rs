@@ -53,7 +53,7 @@ pub const METHODS: &[&str] = &[
 
 /// The `FileHandle` port (`fs_filehandle.js`), evaluated once: an object with
 /// `open`, `FileHandle`, and the handle forms of `readFile` / `writeFile`.
-fn file_handle_module() -> Result<Value, String> {
+pub fn file_handle_module() -> Result<Value, String> {
     thread_local! {
         static MODULE: std::cell::RefCell<Option<Value>> = const { std::cell::RefCell::new(None) };
     }

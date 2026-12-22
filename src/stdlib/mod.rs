@@ -272,7 +272,15 @@ pub fn namespace_ctors(ns: &str) -> &'static [&'static str] {
         "assert" => &["AssertionError"],
         "console" => &["Console"],
         "vm" => &["Script"],
-        "fs" => &["promises", "Dirent", "Stats"],
+        "fs" => &[
+            "promises",
+            "Dirent",
+            "Stats",
+            "ReadStream",
+            "WriteStream",
+            "FileReadStream",
+            "FileWriteStream",
+        ],
         // `stream/web` exports nothing BUT classes (`METHODS` is empty), so
         // without this arm the namespace had no enumerable key at all: measured
         // against node v26.7.0, `Object.keys(require('stream/web')).length` was
@@ -639,6 +647,7 @@ fn constant_uncached(ns: &str, name: &str) -> Option<Value> {
         "fs" if name == "promises" => {
             Some(with_host(|h| h.alloc(JsObj::Builtin("fs/promises".into()))))
         }
+        "fs" if name.ends_with("Stream") => fs::stream_class(name),
         "worker_threads" => worker_threads::constant(name),
         "https" => https::constant(name),
         "cluster" => cluster::constant(name),
@@ -1136,8 +1145,6 @@ pub fn instance_method_lists(tag: &str) -> (&'static [&'static str], &'static [&
         "ReadStream" => tty::READ_STREAM_METHODS,
         "Dirent" | "Stats" | "BigIntStats" => fs::DIRENT_METHODS,
         "Dir" => fs::DIR_METHODS,
-        "FSReadStream" => fs::READ_STREAM_METHODS,
-        "FSWriteStream" => fs::WRITE_STREAM_METHODS,
         "Resolver" => dns::RESOLVER_METHODS,
         "Histogram" => perf_hooks::HISTOGRAM_METHODS,
         "PerformanceObserver" => perf_hooks::PERFORMANCE_OBSERVER_METHODS,
@@ -1201,8 +1208,6 @@ pub fn instance_method_lists(tag: &str) -> (&'static [&'static str], &'static [&
             | "Http2Stream"
             | "Http2Session"
             | "ClientRequest"
-            | "FSReadStream"
-            | "FSWriteStream"
             | "ChildProcess"
             | "ChildPipe"
     );
@@ -1297,8 +1302,6 @@ pub fn instance_call(
         "Stats" | "BigIntStats" => fs::stats_call(recv, method),
         "Dirent" => fs::dirent_call(recv, method),
         "Dir" => fs::dir_call(recv, method, args),
-        "FSReadStream" => fs::read_stream_call(recv, method, args),
-        "FSWriteStream" => fs::write_stream_call(recv, method, args),
         "Server" | "Socket" | "BlockList" => net::instance_call(tag, recv, method, args),
         "IncomingMessage" | "ServerResponse" | "ClientRequest" | "Agent" => {
             http::instance_call(tag, recv, method, args)

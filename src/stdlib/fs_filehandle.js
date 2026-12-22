@@ -264,15 +264,12 @@ class FileHandle extends EventEmitter {
     return readable;
   }
 
-  // node hands the stream the FileHandle itself, and the stream's autoClose
-  // closes the HANDLE. The streams here take a descriptor, so the stream is
-  // told not to close it and the handle is closed when the stream is.
   createReadStream(options = undefined) {
-    return streamOverHandle(this, fs.createReadStream, 'end', options);
+    return new fs.ReadStream(undefined, { ...options, fd: this });
   }
 
   createWriteStream(options = undefined) {
-    return streamOverHandle(this, fs.createWriteStream, 'finish', options);
+    return new fs.WriteStream(undefined, { ...options, fd: this });
   }
 
   [kRef]() {
@@ -287,13 +284,6 @@ class FileHandle extends EventEmitter {
       closeFd(fd).then(this[kCloseResolve], this[kCloseReject]);
     }
   }
-}
-
-function streamOverHandle(handle, create, done, options) {
-  const autoClose = options?.autoClose ?? true;
-  const stream = create(undefined, { ...options, fd: handle.fd, autoClose: false });
-  if (autoClose) stream.once(done, () => handle.close().then(() => stream.emit('close')));
-  return stream;
 }
 
 async function fsCall(fn, handle, ...args) {
@@ -601,5 +591,5 @@ function signalRefusal(options) {
   }
 }
 
-return { open, FileHandle, readFile, writeFile, signalRefusal };
+return { open, FileHandle, kRef, kUnref, readFile, writeFile, signalRefusal };
 })
