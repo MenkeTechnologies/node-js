@@ -202,6 +202,50 @@ fn set_headers_entries(recv: &Value, entries: &[(String, String)]) {
     set_prop(recv, "@@entries", arr);
 }
 
+/// The names a header list was built with, lowercased name to the spelling it
+/// was first given. undici keeps that spelling for `util.inspect`; every other
+/// observer sees the lowercase name.
+fn header_names(recv: &Value) -> IndexMap<String, Value> {
+    let names = prop(recv, "@@names");
+    with_host(|h| match names.as_ref().and_then(|n| h.get(n)) {
+        Some(JsObj::Object(names)) => names.clone(),
+        _ => IndexMap::new(),
+    })
+}
+
+/// Record (`Some`) or forget (`None`) the spelling of header `lower`.
+fn name_header(recv: &Value, lower: &str, spelling: Option<&str>) {
+    let mut names = header_names(recv);
+    match spelling {
+        Some(s) => {
+            names.insert(lower.to_string(), new_str(s));
+        }
+        None => {
+            names.shift_remove(lower);
+        }
+    }
+    let names = with_host(|h| h.new_object(names));
+    set_prop(recv, "@@names", names);
+    with_host(|h| h.hide_prop(recv, "@@names"));
+}
+
+/// `HeadersList.entries`: each combined value under the name it was given, in
+/// insertion order.
+pub fn headers_entries_object(recv: &Value) -> Value {
+    let names = header_names(recv);
+    let mut out = IndexMap::new();
+    for (lower, _) in headers_entries(recv) {
+        let shown = names
+            .get(&lower)
+            .map(str_of)
+            .unwrap_or_else(|| lower.clone());
+        if let Some(v) = get_header(recv, &lower) {
+            out.insert(shown, new_str(v));
+        }
+    }
+    with_host(|h| h.new_object(out))
+}
+
 /// `new Headers(init)`. `init` is another `Headers`, an array of `[name, value]`
 /// pairs, or a plain object.
 pub fn construct_headers(args: &[Value]) -> Result<Value, String> {
@@ -224,7 +268,11 @@ pub fn construct_headers(args: &[Value]) -> Result<Value, String> {
 /// The `(name, value)` pairs a `HeadersInit` contributes, in order.
 fn init_header_entries(init: &Value) -> Vec<(String, String)> {
     if super::native_tag(init).as_deref() == Some("Headers") {
-        return headers_entries(init);
+        let names = header_names(init);
+        return headers_entries(init)
+            .into_iter()
+            .map(|(k, v)| (names.get(&k).map(str_of).unwrap_or(k), v))
+            .collect();
     }
     // An array of `[name, value]` pairs.
     if with_host(|h| matches!(h.get(init), Some(JsObj::Array(_)))) {
@@ -233,7 +281,7 @@ fn init_header_entries(init: &Value) -> Vec<(String, String)> {
                 .iter()
                 .filter_map(|pair| match h.get(pair) {
                     Some(JsObj::Array(kv)) if kv.len() >= 2 => {
-                        Some((h.str_of(&kv[0]).to_ascii_lowercase(), h.str_of(&kv[1])))
+                        Some((h.str_of(&kv[0]), h.str_of(&kv[1])))
                     }
                     _ => None,
                 })
@@ -246,7 +294,7 @@ fn init_header_entries(init: &Value) -> Vec<(String, String)> {
         Some(JsObj::Object(p)) => p
             .iter()
             .filter(|(k, _)| !k.starts_with("@@"))
-            .map(|(k, v)| (k.to_ascii_lowercase(), h.str_of(v)))
+            .map(|(k, v)| (k.clone(), h.str_of(v)))
             .collect(),
         _ => Vec::new(),
     })
@@ -254,12 +302,18 @@ fn init_header_entries(init: &Value) -> Vec<(String, String)> {
 
 fn append_header(recv: &Value, name: &str, value: &str) {
     let mut e = headers_entries(recv);
-    e.push((name.to_ascii_lowercase(), value.to_string()));
+    let lower = name.to_ascii_lowercase();
+    if !e.iter().any(|(k, _)| *k == lower) {
+        name_header(recv, &lower, Some(name));
+    }
+    e.push((lower, value.to_string()));
     set_headers_entries(recv, &e);
 }
 
 fn set_header(recv: &Value, name: &str, value: &str) {
+    let spelling = name;
     let name = name.to_ascii_lowercase();
+    name_header(recv, &name, Some(spelling));
     let mut e = headers_entries(recv);
     match e.iter().position(|(k, _)| *k == name) {
         Some(i) => {
@@ -325,6 +379,7 @@ pub fn headers_call(recv: &Value, method: &str, args: &[Value]) -> Result<Value,
             let mut e = headers_entries(recv);
             e.retain(|(k, _)| *k != name);
             set_headers_entries(recv, &e);
+            name_header(recv, &name, None);
             Ok(Value::Undef)
         }
         // Iteration is over the SORTED, combined header list (the standard's
@@ -796,7 +851,14 @@ pub fn construct_file(args: &[Value]) -> Result<Value, String> {
         .and_then(|o| prop(o, "type"))
         .map(|v| str_of(&v))
         .unwrap_or_default();
-    Ok(new_blob_parts(&bytes, &lens, &ct, Some(&name)))
+    let file = new_blob_parts(&bytes, &lens, &ct, Some(&name));
+    let modified = args
+        .get(2)
+        .and_then(|o| prop(o, "lastModified"))
+        .map(|v| with_host(|h| h.to_number(&v)))
+        .unwrap_or_else(super::date::now_ms);
+    set_prop(&file, "lastModified", Value::Float(modified));
+    Ok(file)
 }
 
 // ── FormData ─────────────────────────────────────────────────────────────────

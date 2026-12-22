@@ -1,6 +1,6 @@
 // The loader and the internals under node's own library files in this
 // directory. Every other `.js` file here is node v26.15.1's `lib/` file of the
-// same path (MIT; the notice is in each), embedded and evaluated through
+// same path (node is MIT-licensed), embedded and evaluated through
 // `src/stdlib/nodelib.rs`. They are node's text except where this runtime has
 // no counterpart, which is only:
 //

@@ -166,19 +166,57 @@ pub fn require(id: &str) -> Result<Value, String> {
     invoke(&loader, vec![id], None)
 }
 
+/// Node's `[util.inspect.custom]` method for native instances of `tag`
+/// (`inspect_hooks.js`), or `undefined`.
+pub fn inspect_hook(tag: &str) -> Result<Value, String> {
+    thread_local! {
+        static HOOKS: RefCell<Option<Value>> = const { RefCell::new(None) };
+    }
+    let hooks = match HOOKS.with(|h| h.borrow().clone()) {
+        Some(v) => v,
+        None => {
+            let factory = crate::eval_internal(include_str!("inspect_hooks.js"))?;
+            let args = with_host(|h| {
+                let global = h.global_object();
+                let mut args = vec![global];
+                for f in [
+                    "util.inspect",
+                    "util.formatWithOptions",
+                    "nodelib.@@headersEntries",
+                ] {
+                    args.push(h.alloc(JsObj::Builtin(f.into())));
+                }
+                args
+            });
+            let v = invoke(&factory, args, None)?;
+            HOOKS.with(|h| *h.borrow_mut() = Some(v.clone()));
+            v
+        }
+    };
+    crate::builtins::get_property(&hooks, tag)
+}
+
 /// A member of an embedded module.
 pub fn member(id: &str, name: &str) -> Result<Value, String> {
     crate::builtins::get_property(&require(id)?, name)
 }
 
 /// The host hooks `bootstrap.js` is handed.
-pub const METHODS: &[&str] = &["@@compile", "@@require", "@@webInternal"];
+pub const METHODS: &[&str] = &[
+    "@@compile",
+    "@@headersEntries",
+    "@@require",
+    "@@webInternal",
+];
 
 pub fn call(method: &str, args: &[Value]) -> Option<Result<Value, String>> {
     let id = super::arg_str(args, 0);
     Some(match method {
         "@@compile" => compile(&id),
         "@@require" => crate::module::require(&id, std::path::Path::new("/"), ""),
+        "@@headersEntries" => Ok(super::fetch::headers_entries_object(
+            args.first().unwrap_or(&Value::Undef),
+        )),
         "@@webInternal" => super::stream_web::internal_module(&id),
         _ => return None,
     })

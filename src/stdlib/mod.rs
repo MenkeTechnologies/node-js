@@ -904,7 +904,10 @@ pub fn instance_inspect_members(tag: &str) -> (&'static [&'static str], bool) {
 /// `S { signal: … }`, and an `EventTarget` subclass prints ` {}` even
 /// with own fields.
 pub fn instance_inspect_is_custom(tag: &str) -> bool {
-    tag == "EventTarget" || !instance_inspect_members(tag).0.is_empty()
+    matches!(
+        tag,
+        "EventTarget" | "URLSearchParams" | "Headers" | "Blob" | "File" | "Response"
+    ) || !instance_inspect_members(tag).0.is_empty()
 }
 
 pub fn instance_members_enumerable(tag: &str) -> bool {
@@ -1169,6 +1172,7 @@ pub fn instance_method_lists(tag: &str) -> (&'static [&'static str], &'static [&
         ],
         "X509Certificate" => &["toString"],
         "FinalizationRegistry" => &["register", "unregister"],
+        "WeakRef" => &["deref"],
         "MIMEType" => util::MIME_TYPE_METHODS,
         "MIMEParams" => util::MIME_PARAMS_METHODS,
         t if fetch::is_class(t) => fetch::methods_for(t),

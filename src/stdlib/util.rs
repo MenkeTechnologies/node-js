@@ -192,7 +192,7 @@ fn apply_inspect_options(options: &Value) {
                 // unlimited. Treating anything below zero as unlimited
                 // made `{ depth: -1 }` print the whole object.
                 match n {
-                    _ if n.is_nan() || n == f64::INFINITY => i64::MAX,
+                    _ if n.is_nan() || n == f64::INFINITY => crate::host::UNLIMITED_DEPTH,
                     _ if n == f64::NEG_INFINITY => i64::MIN,
                     _ => n.trunc().clamp(i64::MIN as f64, i64::MAX as f64) as i64,
                 }

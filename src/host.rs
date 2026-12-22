@@ -7473,6 +7473,54 @@ pub(crate) fn inspect_compact() -> i64 {
     INSPECT_COMPACT.with(|x| x.get())
 }
 
+/// The options of the render in progress. A custom inspect method that calls
+/// `util.inspect` sets and then resets them, so they are put back around it.
+struct InspectOptions {
+    depth: i64,
+    compact: i64,
+    break_length: usize,
+    sorted: bool,
+    max_array_length: usize,
+    custom: bool,
+    getters: u8,
+    numeric_separator: bool,
+    show_proxy: bool,
+    max_string_length: usize,
+    show_hidden: bool,
+}
+
+impl InspectOptions {
+    fn current() -> InspectOptions {
+        InspectOptions {
+            depth: inspect_max_depth(),
+            compact: inspect_compact(),
+            break_length: break_length(),
+            sorted: inspect_sorted(),
+            max_array_length: inspect_max_array_length(),
+            custom: inspect_custom(),
+            getters: INSPECT_GETTERS.with(|x| x.get()),
+            numeric_separator: INSPECT_NUMERIC_SEPARATOR.with(|x| x.get()),
+            show_proxy: INSPECT_SHOW_PROXY.with(|x| x.get()),
+            max_string_length: INSPECT_MAX_STRING_LENGTH.with(|x| x.get()),
+            show_hidden: inspect_show_hidden(),
+        }
+    }
+
+    fn apply(&self) {
+        set_inspect_max_depth(self.depth);
+        set_inspect_compact(self.compact);
+        set_inspect_break_length(self.break_length);
+        set_inspect_sorted(self.sorted);
+        set_inspect_max_array_length(self.max_array_length);
+        set_inspect_custom(self.custom);
+        set_inspect_getters(self.getters);
+        set_inspect_numeric_separator(self.numeric_separator);
+        set_inspect_show_proxy(self.show_proxy);
+        set_inspect_max_string_length(self.max_string_length);
+        set_inspect_show_hidden(self.show_hidden);
+    }
+}
+
 /// Set the `util.inspect` depth for the next render (restore to 2 after).
 pub fn set_inspect_max_depth(d: i64) {
     INSPECT_MAX_DEPTH.with(|c| c.set(d));
@@ -7755,24 +7803,42 @@ fn uncaught_text(msg: &str) -> String {
     }
 }
 
+/// Inspect depths from here up print without limit: `Infinity`, and one above
+/// it `null`, which a custom inspect method can tell apart.
+pub const UNLIMITED_DEPTH: i64 = i64::MAX - 1;
+
+/// An inspect depth as the number (or `null`) a script gave for it.
+fn depth_value(h: &JsHost, depth: i64) -> Value {
+    match depth {
+        i64::MAX => h.null(),
+        UNLIMITED_DEPTH => Value::Float(f64::INFINITY),
+        n => Value::Float(n as f64),
+    }
+}
+
+/// Whether `v` is the `prototype` of its own `constructor` property.
+fn is_constructor_prototype(v: &Value) -> Result<bool, String> {
+    let Some(ctor) = with_host(|h| match h.get(v) {
+        Some(JsObj::Object(p)) => p.get("constructor").cloned(),
+        _ => None,
+    }) else {
+        return Ok(false);
+    };
+    Ok(with_host(|h| is_callable(h, &ctor))
+        && crate::builtins::get_property(&ctor, "prototype")? == *v)
+}
+
 /// The `(options, inspect)` arguments node passes a custom method, built once
 /// per render: its user options with a colourless `stylize`, and `util.inspect`.
 fn custom_inspect_args() -> Result<(Value, Value), String> {
     let stylize = crate::eval_internal("(function stylizeNoColor(str) { return str; })")?;
     let depth = inspect_max_depth();
     let opts = with_host(|h| {
-        let num = |n: i64| {
-            if n >= i64::MAX / 4 {
-                Value::Float(f64::INFINITY)
-            } else {
-                Value::Float(n as f64)
-            }
-        };
         let max_array = inspect_max_array_length();
         let mut m: IndexMap<String, Value> = IndexMap::new();
         m.insert("stylize".into(), stylize);
         m.insert("showHidden".into(), Value::Bool(inspect_show_hidden()));
-        m.insert("depth".into(), num(depth));
+        m.insert("depth".into(), depth_value(h, depth));
         m.insert("colors".into(), Value::Bool(false));
         m.insert("customInspect".into(), Value::Bool(true));
         m.insert("showProxy".into(), Value::Bool(false));
@@ -7918,23 +7984,48 @@ fn collect_custom_renders(
         let sym = h.symbol_for("nodejs.util.inspect.custom");
         h.property_key(&sym)
     });
-    let method = if inspect_custom() {
-        crate::builtins::get_property(v, &key)?
-    } else {
-        Value::Undef
-    };
+    let mut method = Value::Undef;
+    // Node's own prototypes carry the hook too, so it is filtered out for them:
+    // `value.constructor.prototype === value`.
+    if inspect_custom() && !is_constructor_prototype(v)? {
+        method = crate::builtins::get_property(v, &key)?;
+        if let (Value::Undef, Some(tag)) = (&method, crate::stdlib::native_tag(v)) {
+            if crate::stdlib::instance_inspect_is_custom(&tag) {
+                method = crate::stdlib::nodelib::inspect_hook(&tag)?;
+            }
+        }
+    }
     if with_host(|h| is_callable(h, &method)) {
         if ctx.is_none() {
             *ctx = Some(custom_inspect_args()?);
         }
         let (opts, inspect) = ctx.clone().unwrap_or((Value::Undef, Value::Undef));
         let max = inspect_max_depth();
-        let depth = if max >= i64::MAX / 4 {
-            Value::Float(f64::INFINITY)
-        } else {
-            Value::Float((max - level) as f64)
-        };
-        let ret = invoke(&method, vec![depth, opts, inspect], Some(v.clone()))?;
+        let depth = with_host(|h| {
+            depth_value(
+                h,
+                max.saturating_sub(if max >= UNLIMITED_DEPTH { 0 } else { level }),
+            )
+        });
+        let saved = InspectOptions::current();
+        let ret = invoke(&method, vec![depth, opts, inspect], Some(v.clone()));
+        saved.apply();
+        let ret = ret?;
+        // Past the depth limit node's own hooks return the instance. One whose
+        // state is all private then has no key to cut off and prints as empty; a
+        // Blob's state is symbol-keyed.
+        if with_host(|h| h.strict_eq(&ret, v)) {
+            let name = with_host(|h| h.ctor_name(v));
+            let text = match crate::stdlib::native_tag(v).as_deref() {
+                Some("URL" | "AbortController" | "TextEncoder") => Some(format!("{name} {{}}")),
+                Some("Blob" | "File") => Some(format!("[{name}]")),
+                _ => None,
+            };
+            if let Some(text) = text {
+                CUSTOM_RENDERS.with(|m| m.borrow_mut().insert(*id, CustomRender::Text(text)));
+                return Ok(());
+            }
+        }
         if !with_host(|h| h.strict_eq(&ret, v)) {
             let text = with_host(|h| match h.get(&ret) {
                 _ if matches!(ret, Value::Str(_)) => Some(h.str_of(&ret)),

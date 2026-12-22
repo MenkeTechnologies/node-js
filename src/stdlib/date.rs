@@ -82,7 +82,7 @@ const MONTHS: [&str; 12] = [
 ];
 
 /// Milliseconds since the Unix epoch, right now.
-fn now_ms() -> f64 {
+pub(super) fn now_ms() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as f64)
