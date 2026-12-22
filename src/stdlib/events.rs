@@ -460,11 +460,12 @@ fn remove_listener(recv: &Value, name: &str, event: Value, f: &Value) -> Result<
                 break;
             }
         }
-        position.map(|i| {
-            remove_at(recv, name, i);
-            original_listener(f)
-        })
-        .transpose()?
+        position
+            .map(|i| {
+                remove_at(recv, name, i);
+                original_listener(f)
+            })
+            .transpose()?
     };
     // `removeListener` fires AFTER the removal, and only when one happened.
     if let Some(shown) = removed {
@@ -630,7 +631,7 @@ pub fn static_call(method: &str, args: &[Value]) -> Option<Result<Value, String>
 
 /// `EventEmitter.init(emitter)` — ensure the hidden emitter maps exist on
 /// `emitter` (used when mixing the emitter surface into a plain object).
-fn init_emitter(emitter: Value) -> Value {
+pub fn init_emitter(emitter: Value) -> Value {
     with_host(|h| {
         let has = matches!(h.get(&emitter), Some(JsObj::Object(p)) if p.contains_key("@@on"));
         if !has {

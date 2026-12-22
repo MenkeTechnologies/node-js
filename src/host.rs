@@ -2094,6 +2094,15 @@ impl JsHost {
         }
     }
 
+    /// Whether `owner` itself holds a data property `key`.
+    fn owns_data(&self, owner: &Value, key: &str) -> bool {
+        match (self.get(owner), owner) {
+            (Some(JsObj::Object(props)), _) => props.contains_key(key),
+            (_, Value::Obj(i)) => self.fn_props.get(i).is_some_and(|t| t.contains_key(key)),
+            _ => false,
+        }
+    }
+
     pub fn own_accessor(&self, owner: &Value, key: &str) -> Option<(Option<Value>, Option<Value>)> {
         if let Value::Obj(i) = owner {
             self.accessors.get(i).and_then(|m| m.get(key).cloned())
@@ -9313,6 +9322,17 @@ pub fn invoke(callable: &Value, args: Vec<Value>, this: Option<Value>) -> Result
             adopt_native_slots(&target, &built);
             Ok(Value::Undef)
         }
+        // `EventEmitter.call(obj)` initializes ANY object: node runs
+        // `EventEmitter.init.call(this)`, which leaves existing listeners alone.
+        Some(JsObj::Builtin(ref name))
+            if name == "EventEmitter"
+                && this
+                    .as_ref()
+                    .is_some_and(|t| with_host(|h| h.kind_of(t)) == Some(ObjKind::Object)) =>
+        {
+            crate::stdlib::events::init_emitter(this.expect("guard checked"));
+            Ok(Value::Undef)
+        }
         // A `Promise` static reached through `.call`/`.apply` checks its
         // receiver first, as 27.2.4 does: `Promise.resolve.call(1)` throws.
         Some(JsObj::Builtin(name)) if name.starts_with("Promise.") && this.is_some() => {
@@ -11766,18 +11786,22 @@ pub fn lookup_chain(h: &JsHost, recv: &Value, key: &str) -> Option<Value> {
 }
 
 /// Find a getter/setter accessor for `key` on `recv` or up its prototype chain.
+///
+/// `None` as well where a data property nearer than the accessor shadows it:
+/// `get x() { Object.defineProperty(this, 'x', { value }) }`, the memoizing
+/// getter, reads the value from then on.
 pub fn lookup_accessor(
     h: &JsHost,
     recv: &Value,
     key: &str,
 ) -> Option<(Option<Value>, Option<Value>)> {
-    if let Some(a) = h.own_accessor(recv, key) {
-        return Some(a);
-    }
-    let mut cur = h.proto_of(recv);
+    let mut cur = Some(recv.clone());
     while let Some(p) = cur {
         if let Some(a) = h.own_accessor(&p, key) {
             return Some(a);
+        }
+        if h.owns_data(&p, key) {
+            return None;
         }
         cur = h.proto_of(&p);
     }
