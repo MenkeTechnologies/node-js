@@ -16,6 +16,14 @@ use std::cell::RefCell;
 /// The embedded files, by the id node requires them under.
 const FILES: &[(&str, &str)] = &[
     (
+        "internal/crypto/cipher",
+        include_str!("nodelib/internal/crypto/cipher.js"),
+    ),
+    (
+        "internal/crypto/hash",
+        include_str!("nodelib/internal/crypto/hash.js"),
+    ),
+    (
         "internal/events/abort_listener",
         include_str!("nodelib/internal/events/abort_listener.js"),
     ),
@@ -62,6 +70,10 @@ const FILES: &[(&str, &str)] = &[
     (
         "internal/streams/iter/types",
         include_str!("nodelib/internal/streams/iter/types.js"),
+    ),
+    (
+        "internal/streams/lazy_transform",
+        include_str!("nodelib/internal/streams/lazy_transform.js"),
     ),
     (
         "internal/streams/legacy",
@@ -117,6 +129,10 @@ const FILES: &[(&str, &str)] = &[
         include_str!("nodelib/stream/promises.js"),
     ),
     (
+        "internal_binding/crypto",
+        include_str!("nodelib/internal_binding/crypto.js"),
+    ),
+    (
         "internal_binding/zlib",
         include_str!("nodelib/internal_binding/zlib.js"),
     ),
@@ -128,7 +144,7 @@ const FILES: &[(&str, &str)] = &[
 const PUBLIC: &[&str] = &["stream", "stream/consumers", "stream/promises", "zlib"];
 
 /// The native bindings `internalBinding` finds here, each a namespace.
-const BINDINGS: &[&str] = &["event_loop", "zlib_codec"];
+const BINDINGS: &[&str] = &["crypto_handle", "event_loop", "zlib_codec"];
 
 /// Members of the `event_loop` binding.
 pub const EVENT_LOOP: &[&str] = &["queueIo"];
@@ -148,7 +164,7 @@ pub fn require(id: &str) -> Result<Value, String> {
     let loader = match REQUIRE.with(|r| r.borrow().clone()) {
         Some(f) => f,
         None => {
-            let factory = crate::eval_internal(include_str!("nodelib/bootstrap.js"))?;
+            let factory = crate::eval_internal_cached(include_str!("nodelib/bootstrap.js"))?;
             let args = with_host(|h| {
                 let global = h.global_object();
                 let mut args = vec![global];
@@ -262,7 +278,7 @@ fn compile(id: &str) -> Result<Value, String> {
     let Some((_, src)) = FILES.iter().find(|(name, _)| *name == id) else {
         return Ok(Value::Undef);
     };
-    crate::eval_internal(&format!(
+    crate::eval_internal_cached(&format!(
         "(function (exports, require, module, process, internalBinding, primordials) {{{src}\n}})"
     ))
 }

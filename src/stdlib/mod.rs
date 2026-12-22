@@ -27,6 +27,7 @@ pub mod cluster;
 pub mod console;
 pub mod constants;
 pub mod crypto;
+pub mod crypto_handle;
 pub mod date;
 pub mod dgram;
 pub mod diagnostics_channel;
@@ -219,6 +220,7 @@ pub fn namespace_methods(ns: &str) -> &'static [&'static str] {
         "net" => net::MODULE_METHODS,
         "http" => http::MODULE_METHODS,
         "worker_threads" => worker_threads::METHODS,
+        "crypto_handle" => crypto_handle::BINDING,
         "zlib_codec" => zlib::BINDING,
         "event_loop" => nodelib::EVENT_LOOP,
         "querystring" => querystring::METHODS,
@@ -433,6 +435,7 @@ pub fn call(name: &str, args: &[Value]) -> Option<Result<Value, String>> {
         "net" => net::call(m, args)?,
         "http" => http::call(m, args)?,
         "worker_threads" => worker_threads::call(m, args)?,
+        "crypto_handle" => crypto_handle::call(m, args)?,
         "zlib_codec" => zlib::call(m, args)?,
         "event_loop" => nodelib::event_loop_call(m, args)?,
         "querystring" => querystring::call(m, args)?,
@@ -658,21 +661,15 @@ fn constant_uncached(ns: &str, name: &str) -> Option<Value> {
         "stream/web" => stream_web::constant(name),
         // util.types / util.TextEncoder|TextDecoder / util.MIMEType|MIMEParams.
         "util" => util::constant(name),
+        "crypto" if matches!(name, "Hash" | "Hmac" | "Cipheriv" | "Decipheriv") => {
+            crypto::embedded_class(name).ok()
+        }
         // crypto class-constructor exports (require('crypto').Sign etc.) — the
         // instances are made by factory fns, but the ctor names must resolve.
         "crypto"
             if matches!(
                 name,
-                "Sign"
-                    | "Verify"
-                    | "KeyObject"
-                    | "DiffieHellman"
-                    | "ECDH"
-                    | "X509Certificate"
-                    | "Hash"
-                    | "Hmac"
-                    | "Cipheriv"
-                    | "Decipheriv"
+                "Sign" | "Verify" | "KeyObject" | "DiffieHellman" | "ECDH" | "X509Certificate"
             ) =>
         {
             Some(with_host(|h| h.alloc(JsObj::Builtin(name.into()))))
@@ -1092,14 +1089,6 @@ pub fn instance_method_lists(tag: &str) -> (&'static [&'static str], &'static [&
             "@@asyncIterator",
         ],
         "StdinIterator" => process::STDIN_ITERATOR_METHODS,
-        // `Hash` and `Hmac` answer the same two methods (both route to
-        // `crypto::hashlike_call`). Only `Hmac` was listed, so
-        // `ensure_ctor_proto("Hash")` found nothing and `crypto.Hash.prototype`
-        // read `undefined` — the ES5-subclassing hole this table exists to
-        // close, still open for one of the two constructors it documents.
-        // `copy` is Hash-only — an Hmac cannot be forked.
-        "Hash" => &["update", "digest", "copy"],
-        "Hmac" => &["update", "digest"],
         "Crypto" => crypto::WEBCRYPTO_METHODS,
         "webcrypto.SubtleCrypto" => crypto::SUBTLE_METHODS,
         // `performance` is the `Performance` instance; the methods it shares
@@ -1137,7 +1126,6 @@ pub fn instance_method_lists(tag: &str) -> (&'static [&'static str], &'static [&
         "Http2Server" => http2::SERVER_METHODS,
         "Http2Stream" => http2::STREAM_METHODS,
         "Http2Session" => http2::SESSION_METHODS,
-        "Cipheriv" | "Decipheriv" => &["update", "final", "setAutoPadding"],
         "BlockList" => net::BLOCKLIST_METHODS,
         "ClientRequest" => http::CLIENT_REQUEST_METHODS,
         "Agent" => &["destroy", "getName"],
@@ -1276,8 +1264,6 @@ pub fn instance_call(
         "EventTarget" | "Event" | "CustomEvent" => {
             event_target::instance_call(tag, recv, method, &args)
         }
-        "Hash" => crypto::instance_call(recv, method, &args),
-        "Hmac" => crypto::hmac_instance_call(recv, method, &args),
         "Interface" => readline::instance_call(recv, method, args),
         "ReadlineIterator" => readline::iterator_call(recv, method),
         "Script" => vm::instance_call(recv, method, args),
@@ -1306,7 +1292,6 @@ pub fn instance_call(
         "IncomingMessage" | "ServerResponse" | "ClientRequest" | "Agent" => {
             http::instance_call(tag, recv, method, args)
         }
-        "Cipheriv" | "Decipheriv" => crypto::cipher_instance_call(tag, recv, method, &args),
         "Sign" | "Verify" => crypto::sign_verify_instance_call(tag, recv, method, &args),
         "KeyObject"
         | "SecretKeyObject"

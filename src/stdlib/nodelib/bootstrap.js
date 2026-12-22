@@ -22,7 +22,7 @@
 // * `nodeError`    — `util.@@nodeError`, node's coded errors.
 // * `publicRequire`— this runtime's native core modules.
 // * `webInternal`  — an `internal/webstreams/*` module of the web-streams port.
-// * `bindings`     — native bindings by name (`zlib_codec`, `event_loop`).
+// * `bindings`     — native bindings by name (`crypto_handle`, `zlib_codec`, …).
 (function (global, compile, nodeError, publicRequire, webInternal, bindings) {
 'use strict';
 
@@ -67,6 +67,7 @@ const special = {
   TypedArrayPrototypeSet: uncurryThis(Uint8Array.prototype.set),
   TypedArrayPrototypeSubarray: uncurryThis(Uint8Array.prototype.subarray),
   TypedArrayPrototypeFill: uncurryThis(Uint8Array.prototype.fill),
+  TypedArrayPrototypeIncludes: uncurryThis(Uint8Array.prototype.includes),
 };
 
 const lower = (s) => s[0].toLowerCase() + s.slice(1);
@@ -136,6 +137,7 @@ function requireBuiltin(id) {
 // the public modules expose; the handles come from the host.
 const bindingLoaders = {
   __proto__: null,
+  crypto: () => requireBuiltin('internal_binding/crypto'),
   zlib: () => requireBuiltin('internal_binding/zlib'),
   // Only `windowsHandle` reaches it, which `isWindows` refuses first.
   fs: () => ({ __proto__: null }),
@@ -188,6 +190,11 @@ function E(code, message, Base, ...others) {
 
 E('ERR_BROTLI_INVALID_PARAM', '%s is not a valid Brotli parameter', RangeError);
 E('ERR_BUFFER_TOO_LARGE', 'Cannot create a Buffer larger than %s bytes', RangeError);
+E('ERR_CRYPTO_HASH_FINALIZED', 'Digest already called', Error);
+E('ERR_CRYPTO_HASH_UPDATE_FAILED', 'Hash update failed', Error);
+E('ERR_CRYPTO_INVALID_KEY_OBJECT_TYPE', 'Invalid key object type %s, expected %s.', TypeError);
+E('ERR_CRYPTO_INVALID_STATE', (operation) =>
+  `Invalid state${operation === undefined ? '' : ` for operation ${operation}`}`, Error);
 E('ERR_FEATURE_UNAVAILABLE_ON_PLATFORM',
   'The feature %s is unavailable on the current platform, which is being used to run Node.js',
   TypeError);
@@ -423,7 +430,9 @@ builtins['internal/util'] = () => {
                       `Instantiating ${target.name} without the 'new' keyword has been deprecated.`);
       return Reflect.construct(target, args);
     },
-    getDeprecationWarningEmitter: (code, msg) => () => emitDeprecation(code, msg),
+    getDeprecationWarningEmitter: (code, msg, deprecated, useEmitSync, shouldEmit = () => true) =>
+      (arg) => { if (shouldEmit(arg)) emitDeprecation(code, msg); },
+    encodingsMap: {},
     emitExperimentalWarning(feature) {
       if (warned.has(feature)) return;
       warned.add(feature);
@@ -507,6 +516,57 @@ builtins['internal/buffer'] = () => {
     FastBuffer: function FastBuffer(source, byteOffset, length) {
       return typeof source === 'object' ?
         Buffer.from(source, byteOffset, length) : Buffer.alloc(source ?? 0);
+    },
+  };
+};
+
+// ── internal/crypto ─────────────────────────────────────────────────────────
+
+builtins['internal/crypto/util'] = () => {
+  const { Buffer } = publicRequire('buffer');
+  const { isAnyArrayBuffer } = publicRequire('util').types;
+  const { validateString } = requireBuiltin('internal/validators');
+  return {
+    kHandle: Symbol('kHandle'),
+    getCachedHashId() {},
+    getHashCache() {},
+    getStringOption(options, key) {
+      let value;
+      if (options && (value = options[key]) != null)
+        validateString(value, `options.${key}`);
+      return value;
+    },
+    getArrayBufferOrView(buffer, name, encoding) {
+      if (isAnyArrayBuffer(buffer)) return buffer;
+      if (typeof buffer === 'string')
+        return Buffer.from(buffer, encoding === 'buffer' ? 'utf8' : encoding);
+      if (!ArrayBuffer.isView(buffer)) {
+        throw new codes.ERR_INVALID_ARG_TYPE(
+          name, ['string', 'ArrayBuffer', 'Buffer', 'TypedArray', 'DataView'], buffer);
+      }
+      return buffer;
+    },
+  };
+};
+
+builtins['internal/crypto/keys'] = () => {
+  const { isAnyArrayBuffer, isKeyObject } = publicRequire('util').types;
+  const { getArrayBufferOrView } = requireBuiltin('internal/crypto/util');
+  return {
+    // The native handles read a KeyObject's bytes themselves.
+    prepareSecretKey(key, encoding) {
+      if (isKeyObject(key)) {
+        if (key.type !== 'secret')
+          throw new codes.ERR_CRYPTO_INVALID_KEY_OBJECT_TYPE(key.type, 'secret');
+        return key;
+      }
+      if (typeof key !== 'string' && !ArrayBuffer.isView(key) && !isAnyArrayBuffer(key)) {
+        throw new codes.ERR_INVALID_ARG_TYPE(
+          'key',
+          ['string', 'ArrayBuffer', 'Buffer', 'TypedArray', 'DataView', 'KeyObject', 'CryptoKey'],
+          key);
+      }
+      return getArrayBufferOrView(key, 'key', encoding);
     },
   };
 };

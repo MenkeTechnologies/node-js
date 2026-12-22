@@ -279,6 +279,24 @@ pub fn eval_internal(src: &str) -> Result<Value, String> {
     eval_in_global_scope_from(src, Some(host::ScriptOrigin::internal("node:internal")))
 }
 
+/// [`eval_internal`] through the bytecode cache, for the large embedded library
+/// files: `require('stream')` compiles some fifteen of them. The entry is keyed
+/// apart from a script of the same text, since only this form keeps a
+/// completion value.
+pub fn eval_internal_cached(src: &str) -> Result<Value, String> {
+    let key = format!("// completion\n{src}");
+    let prog = match cache::load(&key) {
+        Some(prog) => prog,
+        None => {
+            let prog = compile_completion(src)?;
+            let _ = cache::store(&key, &prog);
+            prog
+        }
+    };
+    let chunk = load_merged_from(prog, Some(host::ScriptOrigin::internal("node:internal")));
+    host::run_chunk_in_global_scope(chunk)
+}
+
 /// [`eval_in_global_scope`] for source node names `origin` (a CommonJS
 /// module's file; see [`load_merged_from`]).
 pub fn eval_in_global_scope_from(

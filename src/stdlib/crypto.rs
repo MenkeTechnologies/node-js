@@ -1,45 +1,25 @@
 //! Node `crypto` module.
 //!
-//! * `createHash(algo)` → a `Hash` instance (`update(...).digest(enc)`), backed
-//!   by the `md-5`/`sha1`/`sha2` crates.
-//! * `createHmac(algo, key)` → an `Hmac` instance (`update(...).digest(enc)`),
-//!   backed by the `hmac` crate over the same digests.
+//! * `createHash`, `createHmac`, `createCipheriv`, `createDecipheriv` and `hash`
+//!   are node's own JavaScript (`nodelib/internal/crypto/`) over the contexts in
+//!   `crypto_handle.rs`.
 //! * `randomBytes`, `randomUUID`, `randomInt` — CSPRNG output via `getrandom`.
-//!
-//! `Hash`/`Hmac` are plain objects tagged `@@native = "Hash"` / `"Hmac"`
-//! accumulating input in a hidden `@@data` byte array until `digest` finalizes.
 
 use super::{arg_str, to_base64, to_hex};
 use crate::host::{is_callable, with_host, JsObj};
-use cipher::block_padding::Pkcs7;
-use cipher::{BlockDecryptMut, BlockEncryptMut, KeyIvInit, StreamCipher};
 use fusevm::Value;
 use hkdf::Hkdf;
-use hmac::{Hmac, Mac};
 use indexmap::IndexMap;
-use md5::{Digest as _, Md5};
+use md5::Md5;
 use num_bigint::BigUint;
 use p256::elliptic_curve::sec1::ToEncodedPoint;
 use pkcs8::{DecodePrivateKey, EncodePrivateKey, LineEnding};
 use rsa::pkcs1::{DecodeRsaPrivateKey, DecodeRsaPublicKey};
 use sha1::Sha1;
-use sha2::{Sha256, Sha384, Sha512};
+use sha2::{Sha224, Sha256, Sha384, Sha512};
 use signature::{SignatureEncoding, Signer, Verifier};
 use spki::{DecodePublicKey, EncodePublicKey};
 use subtle::ConstantTimeEq;
-
-/// Cipher algorithms `createCipheriv`/`createDecipheriv` support (AES CBC/CTR).
-const CIPHERS: &[&str] = &[
-    "aes-128-cbc",
-    "aes-192-cbc",
-    "aes-256-cbc",
-    "aes-128-ctr",
-    "aes-192-ctr",
-    "aes-256-ctr",
-];
-
-/// Digest names `createHash`/`createHmac`/`pbkdf2`/`hkdf` accept.
-const HASHES: &[&str] = &["md5", "sha1", "sha256", "sha512"];
 
 /// Standard EC curve names for `getCurves()`. Key generation over these is not
 /// supported (no EC crate available); the list mirrors the common OpenSSL names
@@ -138,8 +118,8 @@ pub fn subtle_call(method: &str, args: &[Value]) -> Option<Result<Value, String>
                 Value::Undef => with_host(|h| h.str_of(&spec)),
                 n => with_host(|h| h.str_of(&n)),
             };
-            let algo = raw.replace('-', "").to_ascii_lowercase();
-            if !supported(&algo) {
+            let algo = raw.to_ascii_lowercase();
+            if !SUBTLE_DIGESTS.contains(&algo.as_str()) {
                 return Some(Err(crate::host::dom_error(
                     "NotSupportedError",
                     "Unrecognized algorithm name",
@@ -157,42 +137,8 @@ pub fn subtle_call(method: &str, args: &[Value]) -> Option<Result<Value, String>
 
 pub fn call(method: &str, args: &[Value]) -> Option<Result<Value, String>> {
     Some(match method {
-        "createHash" => {
-            let algo = arg_str(args, 0).to_ascii_lowercase();
-            if !supported(&algo) {
-                // Node names no algorithm here — the reference message is the bare
-                // `Digest method not supported`, and it carries no `code`.
-                return Some(Err("Error: Digest method not supported".into()));
-            }
-            Ok(with_host(|h| {
-                let data = h.new_array(Vec::new());
-                let mut m = IndexMap::new();
-                m.insert("@@native".into(), h.new_str("Hash"));
-                m.insert("@@algo".into(), h.new_str(algo));
-                m.insert("@@data".into(), data);
-                h.new_object(m)
-            }))
-        }
-        "createHmac" => {
-            let algo = arg_str(args, 0).to_ascii_lowercase();
-            if !supported(&algo) {
-                // Node names no algorithm here — the reference message is the bare
-                // `Digest method not supported`, and it carries no `code`.
-                return Some(Err("Error: Digest method not supported".into()));
-            }
-            // Key may be a Buffer (raw bytes) or a string (utf8 by default).
-            let key = key_bytes(args.get(1));
-            Ok(with_host(|h| {
-                let data = h.new_array(Vec::new());
-                let keyv = h.new_array(key.iter().map(|b| Value::Float(*b as f64)).collect());
-                let mut m = IndexMap::new();
-                m.insert("@@native".into(), h.new_str("Hmac"));
-                m.insert("@@algo".into(), h.new_str(algo));
-                m.insert("@@key".into(), keyv);
-                m.insert("@@data".into(), data);
-                h.new_object(m)
-            }))
-        }
+        "createHash" => construct_embedded("Hash", args),
+        "createHmac" => construct_embedded("Hmac", args),
         "randomBytes" => {
             let n = super::arg_num(args, 0).max(0.0) as usize;
             let mut buf = vec![0u8; n];
@@ -267,8 +213,8 @@ pub fn call(method: &str, args: &[Value]) -> Option<Result<Value, String>> {
         "hkdfSync" => hkdf(args, None),
         "hkdf" => hkdf(args, args.get(5).cloned()),
         // ── Symmetric ciphers ───────────────────────────────────────────
-        "createCipheriv" => make_cipher("Cipheriv", args),
-        "createDecipheriv" => make_cipher("Decipheriv", args),
+        "createCipheriv" => construct_embedded("Cipheriv", args),
+        "createDecipheriv" => construct_embedded("Decipheriv", args),
         // ── Random fill ─────────────────────────────────────────────────
         "randomFillSync" => random_fill(args),
         // randomFill(buf[, offset[, size]], callback): the callback is the
@@ -291,11 +237,17 @@ pub fn call(method: &str, args: &[Value]) -> Option<Result<Value, String>> {
         }
         // ── Introspection ───────────────────────────────────────────────
         "getHashes" => Ok(with_host(|h| {
-            let items: Vec<Value> = HASHES.iter().map(|s| h.new_str(*s)).collect();
+            let items: Vec<Value> = super::crypto_handle::HASHES
+                .iter()
+                .map(|s| h.new_str(*s))
+                .collect();
             h.new_array(items)
         })),
         "getCiphers" => Ok(with_host(|h| {
-            let items: Vec<Value> = CIPHERS.iter().map(|s| h.new_str(*s)).collect();
+            let items: Vec<Value> = super::crypto_handle::CIPHERS
+                .iter()
+                .map(|c| h.new_str(c.0))
+                .collect();
             h.new_array(items)
         })),
         "getCurves" => Ok(with_host(|h| {
@@ -304,7 +256,8 @@ pub fn call(method: &str, args: &[Value]) -> Option<Result<Value, String>> {
         })),
         // node v26 returns the number 0 (not the boolean false) from getFips().
         "getFips" => Ok(Value::Float(0.0)),
-        "getCipherInfo" => cipher_info(&arg_str(args, 0).to_ascii_lowercase()),
+        "getCipherInfo" => super::nodelib::member("internal/crypto/cipher", "getCipherInfo")
+            .and_then(|f| crate::host::invoke(&f, args.to_vec(), None)),
         // ── randomBytes aliases (all return a Buffer of CSPRNG bytes) ────
         "pseudoRandomBytes" | "prng" | "rng" => {
             let n = super::arg_num(args, 0).max(0.0) as usize;
@@ -328,28 +281,8 @@ pub fn call(method: &str, args: &[Value]) -> Option<Result<Value, String>> {
             }
         }
         // ── One-shot hash (node 21+) ────────────────────────────────────
-        "hash" => {
-            let algo = arg_str(args, 0).to_ascii_lowercase();
-            if !supported(&algo) {
-                // Node names no algorithm here — the reference message is the bare
-                // `Digest method not supported`, and it carries no `code`.
-                return Some(Err("Error: Digest method not supported".into()));
-            }
-            // args[1] is the data (utf8 string or Buffer); there is no input-encoding param.
-            let data = val_bytes_at(args, 1);
-            // args[2] is the output encoding (default "hex"); "buffer" yields a Buffer.
-            let out = digest(&algo, &data);
-            let out_enc = if args.len() > 2 {
-                arg_str(args, 2)
-            } else {
-                "hex".into()
-            };
-            Ok(if out_enc == "buffer" {
-                super::buffer::from_bytes(&out)
-            } else {
-                encode_out(&out, Some(&out_enc))
-            })
-        }
+        "hash" => super::nodelib::member("internal/crypto/hash", "hash")
+            .and_then(|f| crate::host::invoke(&f, args.to_vec(), None)),
         // ── time-ordered UUID v7 ────────────────────────────────────────
         "randomUUIDv7" => uuid_v7(),
         // ── Asymmetric key generation ───────────────────────────────────
@@ -473,215 +406,13 @@ pub fn call(method: &str, args: &[Value]) -> Option<Result<Value, String>> {
     })
 }
 
-/// `Hash` instance methods: `update` (chainable) and `digest`.
-pub fn instance_call(recv: &Value, method: &str, args: &[Value]) -> Result<Value, String> {
-    hashlike_call("Hash", recv, method, args)
-}
-
-/// `Hmac` instance methods: `update` (chainable) and `digest`.
-pub fn hmac_instance_call(recv: &Value, method: &str, args: &[Value]) -> Result<Value, String> {
-    hashlike_call("Hmac", recv, method, args)
-}
-
-/// `Cipheriv`/`Decipheriv` instance methods: `update(data[,inEnc,outEnc])` and
-/// `final([outEnc])`. Input is accumulated in `@@data`; the transform runs at
-/// `final` (CBC needs the full block/padding stream, so `update` returns empty
-/// and `final` returns the whole result — the standard `update()+final()`
-/// concatenation is byte-identical to node).
-pub fn cipher_instance_call(
-    tag: &str,
-    recv: &Value,
-    method: &str,
-    args: &[Value],
-) -> Result<Value, String> {
-    match method {
-        "update" => {
-            // Input after `final` is rejected — this accepted it and answered
-            // with an empty string, so the data silently went nowhere.
-            if finalized(recv) {
-                return Err("Error: Trying to add data in unsupported state".into());
-            }
-            // Shared with `Hash`/`Hmac`: any byte VIEW contributes its bytes,
-            // only a string is decoded, and anything else is rejected. Only a
-            // Buffer was recognised here, so a Uint8Array was stringified.
-            let enc = if args.len() > 1 {
-                arg_str(args, 1)
-            } else {
-                "utf8".into()
-            };
-            let bytes = update_bytes(args, &enc)?;
-            with_host(|h| {
-                if let Some(JsObj::Object(p)) = h.get(recv).cloned() {
-                    if let Some(arr) = p.get("@@data").cloned() {
-                        if let Some(JsObj::Array(items)) = h.get_mut(&arr) {
-                            items.extend(bytes.iter().map(|b| Value::Float(*b as f64)));
-                        }
-                    }
-                }
-            });
-            let out_enc = if args.len() > 2 {
-                Some(arg_str(args, 2))
-            } else {
-                None
-            };
-            Ok(encode_out(&[], out_enc.as_deref()))
-        }
-        "final" => {
-            // A cipher finalizes ONCE. Running the transform again returned a
-            // second, valid-looking ciphertext for input that was already
-            // consumed.
-            if finalized(recv) {
-                return Err(crate::host::coded_error(
-                    "Error",
-                    "ERR_CRYPTO_INVALID_STATE",
-                    "Invalid state",
-                ));
-            }
-            mark_finalized(recv);
-            let (algo, key, iv, data) = with_host(|h| {
-                let (mut algo, mut key, mut iv, mut data) =
-                    (String::new(), Vec::new(), Vec::new(), Vec::new());
-                if let Some(JsObj::Object(p)) = h.get(recv) {
-                    algo = p.get("@@algo").map(|v| h.str_of(v)).unwrap_or_default();
-                    if let Some(JsObj::Array(it)) = p.get("@@key").and_then(|v| h.get(v)) {
-                        key = it.iter().map(|v| h.to_number(v) as u8).collect();
-                    }
-                    if let Some(JsObj::Array(it)) = p.get("@@iv").and_then(|v| h.get(v)) {
-                        iv = it.iter().map(|v| h.to_number(v) as u8).collect();
-                    }
-                    if let Some(JsObj::Array(it)) = p.get("@@data").and_then(|v| h.get(v)) {
-                        data = it.iter().map(|v| h.to_number(v) as u8).collect();
-                    }
-                }
-                (algo, key, iv, data)
-            });
-            let out = cipher_crypt(&algo, &key, &iv, &data, tag == "Cipheriv")?;
-            let out_enc = if args.is_empty() {
-                None
-            } else {
-                Some(arg_str(args, 0))
-            };
-            Ok(encode_out(&out, out_enc.as_deref()))
-        }
-        "setAutoPadding" => Ok(recv.clone()),
-        _ => Err(crate::host::type_error(&format!(
-            "{}.{method} is not a function",
-            tag.to_ascii_lowercase()
-        ))),
-    }
-}
-
-/// Shared `update`/`digest` for `Hash` and `Hmac` (both accumulate into `@@data`;
-/// `digest` finalizes via a plain digest or an HMAC keyed by `@@key`).
-fn hashlike_call(kind: &str, recv: &Value, method: &str, args: &[Value]) -> Result<Value, String> {
-    match method {
-        "update" => {
-            // A finalized digest cannot take more input. This accepted it
-            // silently and folded it into a hash nobody would read, so the
-            // mistake produced no symptom at all.
-            if finalized(recv) {
-                return Err(hash_finalized());
-            }
-            let enc = if args.len() > 1 {
-                arg_str(args, 1)
-            } else {
-                "utf8".into()
-            };
-            // A byte-like VIEW contributes its bytes; only a string goes
-            // through the encoding. Every input used to be stringified first,
-            // so `hash.update(new TextEncoder().encode(s))` hashed
-            // `"[object Object]"`, and a Buffer only worked because
-            // stringifying it happened to yield its utf8 text — which is wrong
-            // the moment the bytes are not valid utf8.
-            let bytes = update_bytes(args, &enc)?;
-            with_host(|h| {
-                if let Some(JsObj::Object(p)) = h.get(recv).cloned() {
-                    if let Some(arr) = p.get("@@data").cloned() {
-                        if let Some(JsObj::Array(items)) = h.get_mut(&arr) {
-                            items.extend(bytes.iter().map(|b| Value::Float(*b as f64)));
-                        }
-                    }
-                }
-            });
-            Ok(recv.clone())
-        }
-        // `Hash.copy()` forks the running state, so the two go on to hash
-        // different tails. Without it the only way to hash a common prefix twice
-        // was to replay the prefix. An Hmac has no `copy`.
-        "copy" if kind == "Hash" => {
-            if finalized(recv) {
-                return Err(hash_finalized());
-            }
-            let (algo, data) = with_host(|h| {
-                let (mut algo, mut data) = (String::new(), Vec::new());
-                if let Some(JsObj::Object(p)) = h.get(recv) {
-                    algo = p.get("@@algo").map(|v| h.str_of(v)).unwrap_or_default();
-                    if let Some(JsObj::Array(items)) = p.get("@@data").and_then(|v| h.get(v)) {
-                        data = items.clone();
-                    }
-                }
-                (algo, data)
-            });
-            Ok(with_host(|h| {
-                let data = h.new_array(data);
-                let mut m = IndexMap::new();
-                m.insert("@@native".into(), h.new_str("Hash"));
-                m.insert("@@algo".into(), h.new_str(algo));
-                m.insert("@@data".into(), data);
-                h.new_object(m)
-            }))
-        }
-        "digest" => {
-            // A second `digest` on a Hash throws; on an Hmac node answers with
-            // an EMPTY buffer instead. Re-running the digest — what this did —
-            // hands back a value that looks valid and is not what node returns.
-            if finalized(recv) {
-                if kind == "Hash" {
-                    return Err(hash_finalized());
-                }
-                let enc = args.first().map(|_| arg_str(args, 0));
-                return Ok(encode_digest(&[], enc.as_deref()));
-            }
-            mark_finalized(recv);
-            let (algo, key, data) = with_host(|h| {
-                let (mut algo, mut key, mut data) = (String::new(), Vec::new(), Vec::new());
-                if let Some(JsObj::Object(p)) = h.get(recv) {
-                    algo = p.get("@@algo").map(|v| h.str_of(v)).unwrap_or_default();
-                    if let Some(JsObj::Array(items)) = p.get("@@data").and_then(|v| h.get(v)) {
-                        data = items.iter().map(|v| h.to_number(v) as u8).collect();
-                    }
-                    if let Some(JsObj::Array(items)) = p.get("@@key").and_then(|v| h.get(v)) {
-                        key = items.iter().map(|v| h.to_number(v) as u8).collect();
-                    }
-                }
-                (algo, key, data)
-            });
-            let out = if kind == "Hmac" {
-                hmac_digest(&algo, &key, &data)
-            } else {
-                digest(&algo, &data)
-            };
-            let enc = if args.is_empty() {
-                None
-            } else {
-                Some(arg_str(args, 0))
-            };
-            Ok(encode_digest(&out, enc.as_deref()))
-        }
-        _ => Err(crate::host::type_error(&format!(
-            "{}.{method} is not a function",
-            kind.to_ascii_lowercase()
-        ))),
-    }
-}
-
 /// The bytes an `update(data[, encoding])` contributes.
 ///
 /// A byte-like VIEW contributes its bytes; only a STRING goes through the
 /// encoding. Anything else is REJECTED rather than stringified: `update(5)`
 /// hashing the text "5" is a silent corruption, since the caller believes a
 /// number went in and gets a digest of something else.
-fn update_bytes(args: &[Value], enc: &str) -> Result<Vec<u8>, String> {
+pub fn update_bytes(args: &[Value], enc: &str) -> Result<Vec<u8>, String> {
     let first = args.first().cloned().unwrap_or(Value::Undef);
     if let Some(b) = super::buffer::view_bytes(&first) {
         return Ok(b);
@@ -697,98 +428,30 @@ fn update_bytes(args: &[Value], enc: &str) -> Result<Vec<u8>, String> {
     Ok(decode(&arg_str(args, 0), enc))
 }
 
-/// Render a finished digest in the requested encoding (a Buffer with none).
-fn encode_digest(out: &[u8], enc: Option<&str>) -> Value {
-    match enc {
-        Some("hex") => with_host(|h| h.new_str(to_hex(out))),
-        Some("base64") | Some("base64url") => with_host(|h| h.new_str(to_base64(out))),
-        Some("latin1") | Some("binary") => {
-            with_host(|h| h.new_str(out.iter().map(|b| *b as char).collect::<String>()))
-        }
-        _ => super::buffer::from_bytes(out),
-    }
-}
+/// The digests `subtle.digest` takes.
+const SUBTLE_DIGESTS: &[&str] = &[
+    "sha-1", "sha-256", "sha-384", "sha-512", "sha3-256", "sha3-384", "sha3-512",
+];
 
-/// Whether `digest` has already run on this `Hash`/`Hmac`.
-fn finalized(recv: &Value) -> bool {
-    with_host(|h| matches!(h.get(recv), Some(JsObj::Object(p)) if p.contains_key("@@done")))
-}
-
-fn mark_finalized(recv: &Value) {
-    with_host(|h| {
-        if let Some(JsObj::Object(p)) = h.get_mut(recv) {
-            p.insert("@@done".into(), Value::Bool(true));
-        }
-    });
-}
-
-fn hash_finalized() -> String {
-    crate::host::coded_error(
-        "Error",
-        "ERR_CRYPTO_HASH_FINALIZED",
-        "Digest already called",
-    )
-}
-
-fn supported(algo: &str) -> bool {
-    matches!(algo, "md5" | "sha1" | "sha256" | "sha512")
-}
-
+/// A one-shot digest, empty for an unknown `algo`.
 fn digest(algo: &str, data: &[u8]) -> Vec<u8> {
-    match algo {
-        "md5" => {
-            let mut h = Md5::new();
-            h.update(data);
-            h.finalize().to_vec()
-        }
-        "sha1" => {
-            let mut h = Sha1::new();
-            h.update(data);
-            h.finalize().to_vec()
-        }
-        "sha512" => {
-            let mut h = Sha512::new();
-            h.update(data);
-            h.finalize().to_vec()
-        }
-        _ => {
-            let mut h = Sha256::new();
-            h.update(data);
-            h.finalize().to_vec()
-        }
-    }
+    super::crypto_handle::HashState::new(algo).map_or_else(Vec::new, |mut state| {
+        state.update(data);
+        state.finish()
+    })
 }
 
-fn hmac_digest(algo: &str, key: &[u8], data: &[u8]) -> Vec<u8> {
-    // HMAC accepts any key length, so `new_from_slice` never fails here.
-    match algo {
-        "md5" => {
-            let mut m = Hmac::<Md5>::new_from_slice(key).expect("HMAC accepts any key length");
-            m.update(data);
-            m.finalize().into_bytes().to_vec()
-        }
-        "sha1" => {
-            let mut m = Hmac::<Sha1>::new_from_slice(key).expect("HMAC accepts any key length");
-            m.update(data);
-            m.finalize().into_bytes().to_vec()
-        }
-        "sha512" => {
-            let mut m = Hmac::<Sha512>::new_from_slice(key).expect("HMAC accepts any key length");
-            m.update(data);
-            m.finalize().into_bytes().to_vec()
-        }
-        _ => {
-            let mut m = Hmac::<Sha256>::new_from_slice(key).expect("HMAC accepts any key length");
-            m.update(data);
-            m.finalize().into_bytes().to_vec()
-        }
-    }
+/// `crypto.Hash`, `Hmac`, `Cipheriv` or `Decipheriv`: node's own class.
+pub fn embedded_class(name: &str) -> Result<Value, String> {
+    let file = match name {
+        "Hash" | "Hmac" => "internal/crypto/hash",
+        _ => "internal/crypto/cipher",
+    };
+    super::nodelib::member(file, name)
 }
 
-/// The `createHmac` key argument as raw bytes: a Buffer's bytes, else the value's
-/// utf8 string encoding.
-fn key_bytes(v: Option<&Value>) -> Vec<u8> {
-    v.map(val_bytes).unwrap_or_default()
+fn construct_embedded(name: &str, args: &[Value]) -> Result<Value, String> {
+    crate::host::construct(&embedded_class(name)?, args.to_vec())
 }
 
 /// A value's raw bytes: a Buffer/TypedArray's backing bytes, else its utf8
@@ -849,7 +512,7 @@ fn bytes_arg(args: &[Value], i: usize, name: &str, expected: &str) -> Result<Vec
 }
 
 /// `val_bytes` for the arg at index `i` (`Value::Undef` → empty).
-fn val_bytes_at(args: &[Value], i: usize) -> Vec<u8> {
+pub fn val_bytes_at(args: &[Value], i: usize) -> Vec<u8> {
     args.get(i).map(val_bytes).unwrap_or_default()
 }
 
@@ -939,6 +602,8 @@ fn pbkdf2_derive(
     match digest {
         "sha1" => pbkdf2::pbkdf2_hmac::<Sha1>(pass, salt, iters, &mut out),
         "sha256" => pbkdf2::pbkdf2_hmac::<Sha256>(pass, salt, iters, &mut out),
+        "sha224" => pbkdf2::pbkdf2_hmac::<Sha224>(pass, salt, iters, &mut out),
+        "sha384" => pbkdf2::pbkdf2_hmac::<Sha384>(pass, salt, iters, &mut out),
         "sha512" => pbkdf2::pbkdf2_hmac::<Sha512>(pass, salt, iters, &mut out),
         "md5" => pbkdf2::pbkdf2_hmac::<Md5>(pass, salt, iters, &mut out),
         _ => {
@@ -994,6 +659,8 @@ fn hkdf_derive(
     let ok = match digest {
         "sha1" => Hkdf::<Sha1>::new(Some(salt), ikm).expand(info, &mut out),
         "sha256" => Hkdf::<Sha256>::new(Some(salt), ikm).expand(info, &mut out),
+        "sha224" => Hkdf::<Sha224>::new(Some(salt), ikm).expand(info, &mut out),
+        "sha384" => Hkdf::<Sha384>::new(Some(salt), ikm).expand(info, &mut out),
         "sha512" => Hkdf::<Sha512>::new(Some(salt), ikm).expand(info, &mut out),
         "md5" => Hkdf::<Md5>::new(Some(salt), ikm).expand(info, &mut out),
         _ => {
@@ -1026,135 +693,6 @@ fn opt_num(obj: &Value, keys: &[&str], default: f64) -> f64 {
     })
 }
 
-/// Build a `Cipheriv`/`Decipheriv` instance object from `(algo, key, iv)`.
-fn make_cipher(tag: &str, args: &[Value]) -> Result<Value, String> {
-    let algo = arg_str(args, 0).to_ascii_lowercase();
-    if !CIPHERS.contains(&algo.as_str()) {
-        // Node names no algorithm here and the code is what callers branch on.
-        // This appended the name and carried no code at all.
-        return Err(crate::host::coded_error(
-            "Error",
-            "ERR_CRYPTO_UNKNOWN_CIPHER",
-            "Unknown cipher",
-        ));
-    }
-    let key = val_bytes_at(args, 1);
-    let iv = val_bytes_at(args, 2);
-    let want_key = key_len(&algo);
-    // A wrong key length is a RangeError and a wrong IV a TypeError — the class
-    // is part of what `catch` dispatches on, and both were plain `Error`s.
-    if key.len() != want_key {
-        return Err(crate::host::coded_error(
-            "RangeError",
-            "ERR_CRYPTO_INVALID_KEYLEN",
-            "Invalid key length",
-        ));
-    }
-    if iv.len() != 16 {
-        return Err(crate::host::coded_error(
-            "TypeError",
-            "ERR_CRYPTO_INVALID_IV",
-            "Invalid initialization vector",
-        ));
-    }
-    Ok(with_host(|h| {
-        let keyv = h.new_array(key.iter().map(|b| Value::Float(*b as f64)).collect());
-        let ivv = h.new_array(iv.iter().map(|b| Value::Float(*b as f64)).collect());
-        let data = h.new_array(Vec::new());
-        let mut m = IndexMap::new();
-        m.insert("@@native".into(), h.new_str(tag));
-        m.insert("@@algo".into(), h.new_str(algo));
-        m.insert("@@key".into(), keyv);
-        m.insert("@@iv".into(), ivv);
-        m.insert("@@data".into(), data);
-        h.new_object(m)
-    }))
-}
-
-/// Cipher `update` input: a Buffer's bytes, else the string decoded by the input
-/// encoding (arg 1, default utf8).
-/// AES-CBC (Pkcs7) / AES-CTR transform. `encrypt` selects direction (CTR is
-/// symmetric so the flag is unused there).
-fn cipher_crypt(
-    algo: &str,
-    key: &[u8],
-    iv: &[u8],
-    data: &[u8],
-    encrypt: bool,
-) -> Result<Vec<u8>, String> {
-    let keyerr = || {
-        crate::host::coded_error(
-            "RangeError",
-            "ERR_CRYPTO_INVALID_KEYLEN",
-            "Invalid key length",
-        )
-    };
-    // OpenSSL's own message, under the code node reports for it.
-    let decerr = || {
-        crate::host::coded_error(
-            "Error",
-            "ERR_OSSL_BAD_DECRYPT",
-            "error:1C800064:Provider routines::bad decrypt",
-        )
-    };
-    match (algo, encrypt) {
-        ("aes-128-cbc", true) => Ok(cbc::Encryptor::<aes::Aes128>::new_from_slices(key, iv)
-            .map_err(|_| keyerr())?
-            .encrypt_padded_vec_mut::<Pkcs7>(data)),
-        ("aes-192-cbc", true) => Ok(cbc::Encryptor::<aes::Aes192>::new_from_slices(key, iv)
-            .map_err(|_| keyerr())?
-            .encrypt_padded_vec_mut::<Pkcs7>(data)),
-        ("aes-256-cbc", true) => Ok(cbc::Encryptor::<aes::Aes256>::new_from_slices(key, iv)
-            .map_err(|_| keyerr())?
-            .encrypt_padded_vec_mut::<Pkcs7>(data)),
-        ("aes-128-cbc", false) => cbc::Decryptor::<aes::Aes128>::new_from_slices(key, iv)
-            .map_err(|_| keyerr())?
-            .decrypt_padded_vec_mut::<Pkcs7>(data)
-            .map_err(|_| decerr()),
-        ("aes-192-cbc", false) => cbc::Decryptor::<aes::Aes192>::new_from_slices(key, iv)
-            .map_err(|_| keyerr())?
-            .decrypt_padded_vec_mut::<Pkcs7>(data)
-            .map_err(|_| decerr()),
-        ("aes-256-cbc", false) => cbc::Decryptor::<aes::Aes256>::new_from_slices(key, iv)
-            .map_err(|_| keyerr())?
-            .decrypt_padded_vec_mut::<Pkcs7>(data)
-            .map_err(|_| decerr()),
-        ("aes-128-ctr", _) => {
-            let mut buf = data.to_vec();
-            ctr::Ctr128BE::<aes::Aes128>::new_from_slices(key, iv)
-                .map_err(|_| keyerr())?
-                .apply_keystream(&mut buf);
-            Ok(buf)
-        }
-        ("aes-192-ctr", _) => {
-            let mut buf = data.to_vec();
-            ctr::Ctr128BE::<aes::Aes192>::new_from_slices(key, iv)
-                .map_err(|_| keyerr())?
-                .apply_keystream(&mut buf);
-            Ok(buf)
-        }
-        ("aes-256-ctr", _) => {
-            let mut buf = data.to_vec();
-            ctr::Ctr128BE::<aes::Aes256>::new_from_slices(key, iv)
-                .map_err(|_| keyerr())?
-                .apply_keystream(&mut buf);
-            Ok(buf)
-        }
-        _ => Err(format!("Error: Unsupported cipher: {algo}")),
-    }
-}
-
-/// Required key length in bytes for a supported cipher name.
-fn key_len(algo: &str) -> usize {
-    if algo.starts_with("aes-128") {
-        16
-    } else if algo.starts_with("aes-192") {
-        24
-    } else {
-        32
-    }
-}
-
 /// Encode bytes for a cipher `update`/`final` (or one-shot `hash`) output.
 fn encode_out(bytes: &[u8], enc: Option<&str>) -> Value {
     match enc {
@@ -1168,36 +706,6 @@ fn encode_out(bytes: &[u8], enc: Option<&str>) -> Value {
         }
         _ => super::buffer::from_bytes(bytes),
     }
-}
-
-/// `getCipherInfo(name)` → `{ name, nid, blockSize, ivLength, mode, keyLength }`.
-fn cipher_info(algo: &str) -> Result<Value, String> {
-    if !CIPHERS.contains(&algo) {
-        return Ok(Value::Undef);
-    }
-    let nid = match algo {
-        "aes-128-cbc" => 419,
-        "aes-192-cbc" => 423,
-        "aes-256-cbc" => 427,
-        "aes-128-ctr" => 904,
-        "aes-192-ctr" => 905,
-        _ => 906,
-    };
-    let (mode, block) = if algo.ends_with("ctr") {
-        ("ctr", 1)
-    } else {
-        ("cbc", 16)
-    };
-    Ok(with_host(|h| {
-        let mut m = IndexMap::new();
-        m.insert("mode".into(), h.new_str(mode));
-        m.insert("name".into(), h.new_str(algo));
-        m.insert("nid".into(), Value::Float(nid as f64));
-        m.insert("keyLength".into(), Value::Float(key_len(algo) as f64));
-        m.insert("blockSize".into(), Value::Float(block as f64));
-        m.insert("ivLength".into(), Value::Float(16.0));
-        h.new_object(m)
-    }))
 }
 
 /// `randomFill`: [`random_fill`], then the callback with `(null, buf)`.
