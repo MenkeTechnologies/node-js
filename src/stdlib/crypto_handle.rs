@@ -561,7 +561,7 @@ struct Mac {
 
 enum Polynomial {
     Ghash(ghash::GHash),
-    Poly1305(poly1305::Poly1305),
+    Poly1305(Box<poly1305::Poly1305>),
 }
 
 impl Mac {
@@ -933,5 +933,8 @@ fn chacha_mode(key: &[u8], iv: &[u8]) -> Mode {
     stream.apply_keystream(&mut mac_key);
     stream.seek(64u32);
     let mac = poly1305::Poly1305::new(GenericArray::from_slice(&mac_key));
-    Mode::ChaCha(Box::new(stream), Some(Mac::new(Polynomial::Poly1305(mac))))
+    Mode::ChaCha(
+        Box::new(stream),
+        Some(Mac::new(Polynomial::Poly1305(Box::new(mac)))),
+    )
 }

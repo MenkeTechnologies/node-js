@@ -174,8 +174,6 @@ chacha20 = "0.9"
 sha3 = "0.10"
 ripemd = "0.1"
 blake2 = "0.10"
-cbc = { version = "0.1", features = ["alloc"] }
-ctr = "0.9"
 cipher = "0.4"
 subtle = "2.6"
 # dns: real recursive/system-config DNS resolution (resolve4/6/Mx/Txt/Cname/…).
