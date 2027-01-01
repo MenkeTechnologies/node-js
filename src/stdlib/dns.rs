@@ -252,17 +252,6 @@ pub const VALUE_KEYS: &[&str] = &[
     "promises",
 ];
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn value_keys_cover_every_constant() {
-        for (k, _) in super::CODE_CONSTANTS {
-            assert!(super::VALUE_KEYS.contains(k), "{k} missing from VALUE_KEYS");
-        }
-        assert_eq!(super::VALUE_KEYS.len(), super::CODE_CONSTANTS.len() + 4);
-    }
-}
-
 // ── dns.lookup (getaddrinfo) ─────────────────────────────────────────────────
 
 /// `dns.lookup(hostname[, options|family], cb)` → `cb(null, address, family)`.
@@ -1440,4 +1429,15 @@ fn set_recv_servers(recv: &Value, list: &[String]) {
             p.insert("@@servers".into(), arr);
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn value_keys_cover_every_constant() {
+        for (k, _) in super::CODE_CONSTANTS {
+            assert!(super::VALUE_KEYS.contains(k), "{k} missing from VALUE_KEYS");
+        }
+        assert_eq!(super::VALUE_KEYS.len(), super::CODE_CONSTANTS.len() + 4);
+    }
 }
