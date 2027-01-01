@@ -15,9 +15,13 @@ use num_bigint::BigUint;
 use p256::elliptic_curve::sec1::ToEncodedPoint;
 use pkcs8::{DecodePrivateKey, EncodePrivateKey, LineEnding};
 use rsa::pkcs1::{DecodeRsaPrivateKey, DecodeRsaPublicKey};
+use rsa::pkcs8::{
+    DecodePrivateKey as _, DecodePublicKey as _, EncodePrivateKey as _, EncodePublicKey as _,
+};
+use rsa::signature::{SignatureEncoding as _, Signer as _, Verifier as _};
 use sha1::Sha1;
 use sha2::{Sha224, Sha256, Sha384, Sha512};
-use signature::{SignatureEncoding, Signer, Verifier};
+use signature::{Signer, Verifier};
 use spki::{DecodePublicKey, EncodePublicKey};
 use subtle::ConstantTimeEq;
 
@@ -1001,14 +1005,15 @@ fn generate_key_pair(kind: &str, opts: Option<&Value>) -> Result<Value, String> 
     let (asym, priv_pem, pub_pem) = match kind {
         "rsa" => {
             let bits = opt_num(opts.unwrap_or(&Value::Undef), &["modulusLength"], 2048.0) as usize;
-            let sk = rsa::RsaPrivateKey::new(&mut rng, bits).map_err(|e| format!("Error: {e}"))?;
-            let pk = rsa::RsaPublicKey::from(&sk);
+            let sk = rsa::PrivateKey::new(&mut getrandom_04::SysRng, bits)
+                .map_err(|e| format!("Error: {e}"))?;
+            let pk = rsa::PublicKey::from(&sk);
             let priv_pem = sk
-                .to_pkcs8_pem(LineEnding::LF)
+                .to_pkcs8_pem(rsa::pkcs8::LineEnding::LF)
                 .map_err(|e| format!("Error: {e}"))?
                 .to_string();
             let pub_pem = pk
-                .to_public_key_pem(LineEnding::LF)
+                .to_public_key_pem(rsa::pkcs8::LineEnding::LF)
                 .map_err(|e| format!("Error: {e}"))?;
             ("rsa", priv_pem, pub_pem)
         }
@@ -1107,11 +1112,10 @@ fn detect_private(bytes: &[u8]) -> Option<&'static str> {
     let pem = std::str::from_utf8(bytes).ok();
     if pem
         .map(|p| {
-            rsa::RsaPrivateKey::from_pkcs8_pem(p).is_ok()
-                || rsa::RsaPrivateKey::from_pkcs1_pem(p).is_ok()
+            rsa::PrivateKey::from_pkcs8_pem(p).is_ok() || rsa::PrivateKey::from_pkcs1_pem(p).is_ok()
         })
         .unwrap_or(false)
-        || rsa::RsaPrivateKey::from_pkcs8_der(bytes).is_ok()
+        || rsa::PrivateKey::from_pkcs8_der(bytes).is_ok()
     {
         return Some("rsa");
     }
@@ -1149,7 +1153,7 @@ fn detect_private(bytes: &[u8]) -> Option<&'static str> {
 fn detect_public(bytes: &[u8]) -> Option<&'static str> {
     let pem = std::str::from_utf8(bytes).ok();
     if pem
-        .map(|p| rsa::RsaPublicKey::from_public_key_pem(p).is_ok())
+        .map(|p| rsa::PublicKey::from_public_key_pem(p).is_ok())
         .unwrap_or(false)
     {
         return Some("rsa");
@@ -1212,11 +1216,11 @@ fn public_pem_from_private(bytes: &[u8], asym: &str) -> Result<String, String> {
     match asym {
         "rsa" => {
             let sk = pem
-                .and_then(|p| rsa::RsaPrivateKey::from_pkcs8_pem(p).ok())
-                .or_else(|| rsa::RsaPrivateKey::from_pkcs8_der(bytes).ok())
+                .and_then(|p| rsa::PrivateKey::from_pkcs8_pem(p).ok())
+                .or_else(|| rsa::PrivateKey::from_pkcs8_der(bytes).ok())
                 .ok_or_else(err)?;
-            rsa::RsaPublicKey::from(&sk)
-                .to_public_key_pem(LineEnding::LF)
+            rsa::PublicKey::from(&sk)
+                .to_public_key_pem(rsa::pkcs8::LineEnding::LF)
                 .map_err(|e| format!("Error: {e}"))
         }
         "ec" => {
@@ -1299,9 +1303,9 @@ fn sign_data(key: &[u8], algo: &str, data: &[u8]) -> Result<Vec<u8>, String> {
     let pem = std::str::from_utf8(key).ok();
     let d = digest_of(algo);
     if let Some(sk) = pem
-        .and_then(|p| rsa::RsaPrivateKey::from_pkcs8_pem(p).ok())
-        .or_else(|| pem.and_then(|p| rsa::RsaPrivateKey::from_pkcs1_pem(p).ok()))
-        .or_else(|| rsa::RsaPrivateKey::from_pkcs8_der(key).ok())
+        .and_then(|p| rsa::PrivateKey::from_pkcs8_pem(p).ok())
+        .or_else(|| pem.and_then(|p| rsa::PrivateKey::from_pkcs1_pem(p).ok()))
+        .or_else(|| rsa::PrivateKey::from_pkcs8_der(key).ok())
     {
         return rsa_sign(&sk, &d, data);
     }
@@ -1320,15 +1324,15 @@ fn sign_data(key: &[u8], algo: &str, data: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 /// RSA PKCS#1 v1.5 signature over `data` for the selected digest.
-fn rsa_sign(sk: &rsa::RsaPrivateKey, digest: &str, data: &[u8]) -> Result<Vec<u8>, String> {
+fn rsa_sign(sk: &rsa::PrivateKey, digest: &str, data: &[u8]) -> Result<Vec<u8>, String> {
     let sig = match digest {
-        "sha256" => rsa::pkcs1v15::SigningKey::<Sha256>::new(sk.clone())
+        "sha256" => rsa::pkcs1v15::SigningKey::<rsa::sha2::Sha256>::new(sk.clone())
             .sign(data)
             .to_vec(),
-        "sha384" => rsa::pkcs1v15::SigningKey::<Sha384>::new(sk.clone())
+        "sha384" => rsa::pkcs1v15::SigningKey::<rsa::sha2::Sha384>::new(sk.clone())
             .sign(data)
             .to_vec(),
-        "sha512" => rsa::pkcs1v15::SigningKey::<Sha512>::new(sk.clone())
+        "sha512" => rsa::pkcs1v15::SigningKey::<rsa::sha2::Sha512>::new(sk.clone())
             .sign(data)
             .to_vec(),
         _ => {
@@ -1345,11 +1349,11 @@ fn verify_data(key: &[u8], algo: &str, data: &[u8], sig: &[u8]) -> Result<bool, 
     let pem = std::str::from_utf8(key).ok();
     let d = digest_of(algo);
     if let Some(pk) = pem
-        .and_then(|p| rsa::RsaPublicKey::from_public_key_pem(p).ok())
-        .or_else(|| pem.and_then(|p| rsa::RsaPublicKey::from_pkcs1_pem(p).ok()))
+        .and_then(|p| rsa::PublicKey::from_public_key_pem(p).ok())
+        .or_else(|| pem.and_then(|p| rsa::PublicKey::from_pkcs1_pem(p).ok()))
         .or_else(|| {
-            pem.and_then(|p| rsa::RsaPrivateKey::from_pkcs8_pem(p).ok())
-                .map(|s| rsa::RsaPublicKey::from(&s))
+            pem.and_then(|p| rsa::PrivateKey::from_pkcs8_pem(p).ok())
+                .map(|s| rsa::PublicKey::from(&s))
         })
     {
         return rsa_verify(&pk, &d, data, sig);
@@ -1388,24 +1392,19 @@ fn verify_data(key: &[u8], algo: &str, data: &[u8], sig: &[u8]) -> Result<bool, 
 }
 
 /// RSA PKCS#1 v1.5 verify for the selected digest.
-fn rsa_verify(
-    pk: &rsa::RsaPublicKey,
-    digest: &str,
-    data: &[u8],
-    sig: &[u8],
-) -> Result<bool, String> {
+fn rsa_verify(pk: &rsa::PublicKey, digest: &str, data: &[u8], sig: &[u8]) -> Result<bool, String> {
     let signature = match rsa::pkcs1v15::Signature::try_from(sig) {
         Ok(s) => s,
         Err(_) => return Ok(false),
     };
     let ok = match digest {
-        "sha256" => rsa::pkcs1v15::VerifyingKey::<Sha256>::new(pk.clone())
+        "sha256" => rsa::pkcs1v15::VerifyingKey::<rsa::sha2::Sha256>::new(pk.clone())
             .verify(data, &signature)
             .is_ok(),
-        "sha384" => rsa::pkcs1v15::VerifyingKey::<Sha384>::new(pk.clone())
+        "sha384" => rsa::pkcs1v15::VerifyingKey::<rsa::sha2::Sha384>::new(pk.clone())
             .verify(data, &signature)
             .is_ok(),
-        "sha512" => rsa::pkcs1v15::VerifyingKey::<Sha512>::new(pk.clone())
+        "sha512" => rsa::pkcs1v15::VerifyingKey::<rsa::sha2::Sha512>::new(pk.clone())
             .verify(data, &signature)
             .is_ok(),
         _ => {
@@ -1505,24 +1504,24 @@ fn rsa_padding(v: &Value) -> (i64, String) {
 }
 
 /// Parse an RSA public key from PEM/DER (or derive from a private key).
-fn parse_rsa_public(key: &[u8]) -> Result<rsa::RsaPublicKey, String> {
+fn parse_rsa_public(key: &[u8]) -> Result<rsa::PublicKey, String> {
     let pem = std::str::from_utf8(key).ok();
-    pem.and_then(|p| rsa::RsaPublicKey::from_public_key_pem(p).ok())
-        .or_else(|| pem.and_then(|p| rsa::RsaPublicKey::from_pkcs1_pem(p).ok()))
-        .or_else(|| rsa::RsaPublicKey::from_public_key_der(key).ok())
+    pem.and_then(|p| rsa::PublicKey::from_public_key_pem(p).ok())
+        .or_else(|| pem.and_then(|p| rsa::PublicKey::from_pkcs1_pem(p).ok()))
+        .or_else(|| rsa::PublicKey::from_public_key_der(key).ok())
         .or_else(|| {
-            pem.and_then(|p| rsa::RsaPrivateKey::from_pkcs8_pem(p).ok())
-                .map(|s| rsa::RsaPublicKey::from(&s))
+            pem.and_then(|p| rsa::PrivateKey::from_pkcs8_pem(p).ok())
+                .map(|s| rsa::PublicKey::from(&s))
         })
         .ok_or_else(|| "Error: Failed to parse RSA public key".into())
 }
 
 /// Parse an RSA private key from PEM/DER.
-fn parse_rsa_private(key: &[u8]) -> Result<rsa::RsaPrivateKey, String> {
+fn parse_rsa_private(key: &[u8]) -> Result<rsa::PrivateKey, String> {
     let pem = std::str::from_utf8(key).ok();
-    pem.and_then(|p| rsa::RsaPrivateKey::from_pkcs8_pem(p).ok())
-        .or_else(|| pem.and_then(|p| rsa::RsaPrivateKey::from_pkcs1_pem(p).ok()))
-        .or_else(|| rsa::RsaPrivateKey::from_pkcs8_der(key).ok())
+    pem.and_then(|p| rsa::PrivateKey::from_pkcs8_pem(p).ok())
+        .or_else(|| pem.and_then(|p| rsa::PrivateKey::from_pkcs1_pem(p).ok()))
+        .or_else(|| rsa::PrivateKey::from_pkcs8_der(key).ok())
         .ok_or_else(|| "Error: Failed to parse RSA private key".into())
 }
 
@@ -1535,13 +1534,13 @@ fn rsa_public_op(args: &[Value], _public: bool, encrypt: bool) -> Result<Value, 
     let data = val_bytes_at(args, 1);
     let out = if encrypt {
         let pk = parse_rsa_public(&key)?;
-        let mut rng = rand_core::OsRng;
+        let mut rng = getrandom_04::SysRng;
         if padding == 1 {
             pk.encrypt(&mut rng, rsa::Pkcs1v15Encrypt, &data)
         } else if oaep == "sha256" {
-            pk.encrypt(&mut rng, rsa::Oaep::new::<Sha256>(), &data)
+            pk.encrypt(&mut rng, rsa::Oaep::<rsa::sha2::Sha256>::new(), &data)
         } else {
-            pk.encrypt(&mut rng, rsa::Oaep::new::<Sha1>(), &data)
+            pk.encrypt(&mut rng, rsa::Oaep::<sha1_011::Sha1>::new(), &data)
         }
         .map_err(|e| format!("Error: {e}"))?
     } else {
@@ -1549,9 +1548,9 @@ fn rsa_public_op(args: &[Value], _public: bool, encrypt: bool) -> Result<Value, 
         if padding == 1 {
             sk.decrypt(rsa::Pkcs1v15Encrypt, &data)
         } else if oaep == "sha256" {
-            sk.decrypt(rsa::Oaep::new::<Sha256>(), &data)
+            sk.decrypt(rsa::Oaep::<rsa::sha2::Sha256>::new(), &data)
         } else {
-            sk.decrypt(rsa::Oaep::new::<Sha1>(), &data)
+            sk.decrypt(rsa::Oaep::<sha1_011::Sha1>::new(), &data)
         }
         .map_err(|e| format!("Error: {e}"))?
     };
@@ -1577,9 +1576,9 @@ fn rsa_public_decrypt(args: &[Value]) -> Result<Value, String> {
     let key = key_material(args.first().unwrap_or(&Value::Undef));
     let ct = val_bytes_at(args, 1);
     let pk = parse_rsa_public(&key)?;
-    let n = BigUint::from_bytes_be(&pk.n().to_bytes_be());
-    let e = BigUint::from_bytes_be(&pk.e().to_bytes_be());
-    let k = pk.n().to_bytes_be().len();
+    let n = BigUint::from_bytes_be(&pk.n_bytes());
+    let e = BigUint::from_bytes_be(&pk.e_bytes());
+    let k = pk.size();
     let s = BigUint::from_bytes_be(&ct);
     let m = s.modpow(&e, &n);
     let mut em = m.to_bytes_be();

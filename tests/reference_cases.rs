@@ -40,6 +40,7 @@ cases! {
     class_super_home
     class_fields_on_exotics
     own_methods_on_exotics
+    rsa_known_answers
 }
 
 /// A case no `cases!` entry names would never run.

@@ -186,7 +186,12 @@ tokio = { version = "1", features = ["rt", "net", "time"] }
 # RSA (keygen/sign/verify/OAEP+PKCS1), NIST P-256/P-384 ECDSA+ECDH, Ed25519,
 # X25519 ECDH, PKCS#8/SPKI/SEC1/PEM key encoding, X.509 parsing, primality
 # (checkPrime/generatePrime), Argon2 KDF.
-rsa = { version = "0.9", features = ["sha2", "pem"] }
+# `pkcs1v15`: RSA_PKCS1_PADDING and the sha*WithRSAEncryption signatures.
+rsa = { version = "0.10", features = ["pkcs1v15"] }
+# What rsa 0.10 takes from the newer RustCrypto generation: its digest traits
+# and its OS RNG. The EC and Ed25519 crates below still use the older one.
+sha1_011 = { package = "sha1", version = "0.11", features = ["oid"] }
+getrandom_04 = { package = "getrandom", version = "0.4", features = ["sys_rng"] }
 p256 = { version = "0.13", features = ["ecdsa", "ecdh", "pem", "pkcs8"] }
 p384 = { version = "0.13", features = ["ecdsa", "ecdh", "pem", "pkcs8"] }
 ecdsa = "0.16"
