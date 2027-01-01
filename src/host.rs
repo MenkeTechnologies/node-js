@@ -9319,10 +9319,7 @@ pub fn invoke(callable: &Value, args: Vec<Value>, this: Option<Value>) -> Result
         // 10.5.12: a proxy has `[[Call]]` only when its target does, and that is
         // settled before the handler is consulted — revoked or not.
         if !with_host(|h| is_callable(h, callable)) {
-            return Err(type_error(&format!(
-                "{} is not a function",
-                with_host(|h| h.str_of(callable))
-            )));
+            return Err(type_error(&not_a_function_message(callable)));
         }
         return crate::proxy::apply(callable, args, this).map(|r| r.expect("kind_of said Proxy"));
     }
@@ -9432,10 +9429,7 @@ pub fn invoke(callable: &Value, args: Vec<Value>, this: Option<Value>) -> Result
             "Class constructor {} cannot be invoked without 'new'",
             c.name
         ))),
-        _ => Err(type_error(&format!(
-            "{} is not a function",
-            with_host(|h| h.str_of(callable))
-        ))),
+        _ => Err(type_error(&not_a_function_message(callable))),
     }
 }
 
@@ -10571,7 +10565,7 @@ fn walk_target_prototype(ctor: &Value) -> Option<Value> {
 }
 
 /// V8's "not a function" wording for a value that was expected to be callable.
-/// A number/string/boolean is named WITH its value (`number 1 is not a
+/// A number/string/boolean/null is named WITH its value (`number 1 is not a
 /// function`, `string "s" is not a function`); every other type is named by type
 /// alone (`object is not a function`, `symbol is not a function`).
 pub fn not_a_function_message(v: &Value) -> String {
@@ -10584,6 +10578,7 @@ pub fn not_a_function_message(v: &Value) -> String {
             Some(JsObj::Str(s)) => format!("string \"{s}\" is not a function"),
             Some(JsObj::Symbol { .. }) => "symbol is not a function".into(),
             Some(JsObj::BigInt(_)) => "bigint is not a function".into(),
+            Some(JsObj::Null) => "object null is not a function".into(),
             _ => "object is not a function".into(),
         },
         _ => "object is not a function".into(),

@@ -506,6 +506,17 @@ impl Engine {
         }))
     }
 
+    /// The names of the pattern's groups, each once, in source order.
+    pub fn group_names(&self) -> Vec<&str> {
+        let mut names: Vec<&str> = Vec::new();
+        for (n, _) in &self.map.names {
+            if !names.contains(&n.as_str()) {
+                names.push(n);
+            }
+        }
+        names
+    }
+
     pub fn captures<'t>(&self, s: &'t str) -> Result<Option<Caps<'t>>, fancy_regex::Error> {
         Ok(self.re.captures(s)?.map(|inner| Caps {
             inner,
@@ -538,8 +549,9 @@ impl<'t> Caps<'t> {
     }
 
     pub fn name(&self, name: &str) -> Option<Match<'t>> {
-        let (_, i) = self.map.names.iter().find(|(n, _)| n == name)?;
-        self.get(*i)
+        // Alternatives may share a name; at most one of them took part.
+        let mut groups = self.map.names.iter().filter(|(n, _)| n == name);
+        groups.find_map(|(_, i)| self.get(*i))
     }
 
     fn valid(&self, f: usize) -> bool {
@@ -969,11 +981,19 @@ fn translate_with(
                             return Err("Invalid capture group name".into());
                         };
                         let name: String = chars[i + 3..i + 3 + close].iter().collect();
-                        let Some((_, index)) = group_names.iter().find(|(n, _)| *n == name) else {
+                        let groups: Vec<usize> = group_names
+                            .iter()
+                            .filter(|(n, _)| *n == name)
+                            .map(|(_, index)| plan.map.fancy_of_js[*index])
+                            .collect();
+                        if groups.is_empty() {
                             return Err("Invalid named capture referenced".into());
-                        };
-                        let index = plan.map.fancy_of_js[*index];
-                        out.push_str(&format!("(?({index})\\{index}|)"));
+                        }
+                        // Whichever of the groups sharing the name took part.
+                        for index in &groups {
+                            out.push_str(&format!("(?({index})\\{index}|"));
+                        }
+                        out.push_str(&")".repeat(groups.len()));
                         i += 4 + close;
                         continue;
                     }
@@ -1263,10 +1283,7 @@ pub fn regexp_method(recv: &Value, name: &str, args: Vec<Value>) -> Result<Value
             let s = with_host(|h| h.str_of(&s));
             regexp_exec(recv, &s)
         }
-        "toString" => Ok(with_host(|h| {
-            let s = h.str_of(recv);
-            h.new_str(s)
-        })),
+        "toString" => regexp_to_string_generic(recv),
         // `compile` is a legacy no-op here (the pattern is already compiled).
         "compile" => Ok(recv.clone()),
         // The symbol-keyed forms ARE the string methods' implementations, so
@@ -1295,6 +1312,83 @@ pub fn regexp_method(recv: &Value, name: &str, args: Vec<Value>) -> Result<Value
         }
         _ => Err(host::type_error(&format!("{name} is not a function"))),
     }
+}
+
+/// The last successful match, behind the Annex B statics `RegExp.$1`,
+/// `RegExp.lastMatch`, …: the pattern, its subject and where the match begins.
+/// Captures are recomputed when one is read.
+struct LastMatch {
+    re: Rc<Engine>,
+    subject: String,
+    start: usize,
+}
+
+thread_local! {
+    static LAST_MATCH: std::cell::RefCell<Option<LastMatch>> = const { std::cell::RefCell::new(None) };
+}
+
+fn note_match(re: &Rc<Engine>, s: &str, start: usize) {
+    LAST_MATCH.with_borrow_mut(|last| match last {
+        Some(l) if l.subject == s => {
+            l.re = re.clone();
+            l.start = start;
+        }
+        _ => {
+            *last = Some(LastMatch {
+                re: re.clone(),
+                subject: s.to_string(),
+                start,
+            })
+        }
+    });
+}
+
+/// `RegExp.$1`…`$9`, `input`/`$_`, `lastMatch`/`$&`, `lastParen`/`$+`,
+/// `leftContext`/`` $` `` and `rightContext`/`$'`; `None` for any other name.
+pub fn legacy_static(name: &str) -> Option<String> {
+    let group = match name.as_bytes() {
+        [b'$', d @ b'1'..=b'9'] => (d - b'0') as usize,
+        _ => 0,
+    };
+    let known = matches!(
+        name,
+        "input"
+            | "$_"
+            | "lastMatch"
+            | "$&"
+            | "lastParen"
+            | "$+"
+            | "leftContext"
+            | "$`"
+            | "rightContext"
+            | "$'"
+    );
+    if group == 0 && !known {
+        return None;
+    }
+    Some(LAST_MATCH.with_borrow(|last| {
+        let Some(l) = last else {
+            return String::new();
+        };
+        let s = l.subject.as_str();
+        if matches!(name, "input" | "$_") {
+            return s.to_string();
+        }
+        let Some(caps) = l.re.captures_from_pos(s, l.start).ok().flatten() else {
+            return String::new();
+        };
+        let text = |i: usize| caps.get(i).map_or("", |m| m.as_str());
+        let whole = caps.get(0).expect("group 0 always participates");
+        match name {
+            "lastMatch" | "$&" => whole.as_str(),
+            "lastParen" | "$+" if caps.len() > 1 => text(caps.len() - 1),
+            "lastParen" | "$+" => "",
+            "leftContext" | "$`" => &s[..whole.start()],
+            "rightContext" | "$'" => &s[whole.end()..],
+            _ => text(group),
+        }
+        .to_string()
+    }))
 }
 
 /// Snapshot the fields we need without holding the host borrow across a match.
@@ -1355,6 +1449,7 @@ pub fn regexp_test(recv: &Value, s: &str) -> bool {
     // engine error as "no match" so a pathological pattern never panics the VM.
     match re.find_from_pos(s, start_byte) {
         Ok(Some(m)) if !sticky || m.start() == start_byte => {
+            note_match(&re, s, m.start());
             if global || sticky {
                 set_last_index(recv, index_of_byte(s, m.end()));
             }
@@ -1398,6 +1493,7 @@ pub fn regexp_exec(recv: &Value, s: &str) -> Result<Value, String> {
         }
     };
     let whole = caps.get(0).unwrap();
+    note_match(&re, s, whole.start());
     if global || sticky {
         set_last_index(recv, index_of_byte(s, whole.end()));
     }
@@ -1425,7 +1521,7 @@ fn build_match_array(re: &Engine, caps: &Caps, s: &str, indices: bool) -> Value 
         h.set_fn_prop(&arr, "input", input);
     });
     // Named groups → a `.groups` object (or `undefined` if the regex has none).
-    let names: Vec<&str> = re.capture_names().flatten().collect();
+    let names = re.group_names();
     if indices {
         attach_indices(caps, s, &arr, &names);
     }
@@ -1527,6 +1623,19 @@ pub fn str_match(s: &str, re_val: &Value) -> Result<Value, String> {
     let Some((re, global, sticky, _)) = regexp_snapshot(re_val) else {
         return Ok(with_host(|h| h.null()));
     };
+    if let Some(exec) = user_exec(re_val)? {
+        if !global {
+            return call_user_exec(re_val, &exec, s);
+        }
+        let found = user_exec_all(re_val, &exec, s, true, U16Index::ZERO)?;
+        return Ok(with_host(|h| {
+            if found.is_empty() {
+                return h.null();
+            }
+            let texts = found.iter().map(|m| h.new_str(m.matched.clone())).collect();
+            h.new_array(texts)
+        }));
+    }
     if !global {
         // A sticky match is an `exec`: it starts at, and advances, `lastIndex`.
         if sticky {
@@ -1540,7 +1649,11 @@ pub fn str_match(s: &str, re_val: &Value) -> Result<Value, String> {
     // so it always collects from the beginning and leaves it there. It was
     // being left wherever the caller had put it.
     set_last_index(re_val, U16Index::ZERO);
-    let matches: Vec<Value> = collect_matches(&re, s, 0, sticky)
+    let found = collect_matches(&re, s, 0, sticky);
+    if let Some(m) = found.last().and_then(|c| c.get(0)) {
+        note_match(&re, s, m.start());
+    }
+    let matches: Vec<Value> = found
         .iter()
         .map(|c| with_host(|h| h.new_str(c.get(0).map_or("", |m| m.as_str()).to_string())))
         .collect();
@@ -1552,9 +1665,12 @@ pub fn str_match(s: &str, re_val: &Value) -> Result<Value, String> {
 }
 
 /// Non-global exec searching from offset 0 (for `str.match` without `g`).
-fn regexp_exec_from_zero(re: &Engine, s: &str, indices: bool) -> Result<Value, String> {
+fn regexp_exec_from_zero(re: &Rc<Engine>, s: &str, indices: bool) -> Result<Value, String> {
     match re.captures(s).ok().flatten() {
-        Some(caps) => Ok(build_match_array(re, &caps, s, indices)),
+        Some(caps) => {
+            note_match(re, s, caps.get(0).map_or(0, |m| m.start()));
+            Ok(build_match_array(re, &caps, s, indices))
+        }
         None => Ok(with_host(|h| h.null())),
     }
 }
@@ -1577,7 +1693,12 @@ pub fn str_match_all(s: &str, re_val: &Value) -> Result<Value, String> {
     // 22.2.6.9 `@@matchAll` clones the regexp with the ORIGINAL's `lastIndex`,
     // so the scan begins there rather than at 0.
     let mut items = Vec::new();
-    if last.get() <= utf16::len(s) {
+    if let Some(exec) = user_exec(re_val)? {
+        // The spec steps a clone, so the original's `lastIndex` stays put.
+        let found = user_exec_all(re_val, &exec, s, true, last)?;
+        set_last_index(re_val, last);
+        items.extend(found.into_iter().map(|m| m.result));
+    } else if last.get() <= utf16::len(s) {
         let start = byte_of_index(s, last);
         for caps in collect_matches(&re, s, start, sticky) {
             items.push(build_match_array(&re, &caps, s, indices));
@@ -1599,10 +1720,18 @@ pub fn str_search(s: &str, re_val: &Value) -> Result<Value, String> {
     let Some((re, _, sticky, _)) = regexp_snapshot(re_val) else {
         return Ok(Value::Float(-1.0));
     };
+    if let Some(exec) = user_exec(re_val)? {
+        let result = call_user_exec(re_val, &exec, s)?;
+        if with_host(|h| h.is_null(&result)) {
+            return Ok(Value::Float(-1.0));
+        }
+        return crate::builtins::get_property(&result, "index");
+    }
     // 22.2.6.12 runs the exec with `lastIndex` 0, so a sticky regexp can only
     // match AT the start; `lastIndex` itself is restored afterwards.
     Ok(match re.find(s).ok().flatten() {
         Some(m) if !sticky || m.start() == 0 => {
+            note_match(&re, s, m.start());
             Value::Float(index_of_byte(s, m.start()).get() as f64)
         }
         _ => Value::Float(-1.0),
@@ -1714,6 +1843,120 @@ pub fn str_split_regex(s: &str, re_val: &Value, limit: Option<usize>) -> Result<
     Ok(with_host(|h| h.new_array(out)))
 }
 
+/// One result object of a script's own `exec`, as `@@match` and `@@replace`
+/// read it (22.2.6.11 step 14).
+struct UserMatch {
+    matched: String,
+    /// Byte offset of the match in the subject.
+    position: usize,
+    captures: Vec<Value>,
+    groups: Value,
+    /// The result object itself, which `matchAll` yields.
+    result: Value,
+}
+
+/// Run a script's own `exec` the way `@@match` and `@@replace` do: once, or
+/// under `g` from `start` until it returns `null`, stepping past an empty
+/// match.
+fn user_exec_all(
+    r: &Value,
+    exec: &Value,
+    s: &str,
+    global: bool,
+    start: U16Index,
+) -> Result<Vec<UserMatch>, String> {
+    let text = |v: &Value| -> Result<String, String> {
+        let v = host::to_string_value(v)?;
+        Ok(with_host(|h| h.str_of(&v)))
+    };
+    let number = |v: &Value| with_host(|h| h.to_number(v));
+    if global {
+        set_last_index(r, start);
+    }
+    let mut out = Vec::new();
+    loop {
+        let result = call_user_exec(r, exec, s)?;
+        if with_host(|h| h.is_null(&result)) {
+            return Ok(out);
+        }
+        let read = |k: &str| crate::builtins::get_property(&result, k);
+        let matched = text(&read("0")?)?;
+        let empty = matched.is_empty();
+        let index = number(&read("index")?).max(0.0) as usize;
+        let mut captures = Vec::new();
+        for i in 1..number(&read("length")?).max(1.0) as usize {
+            let c = read(&i.to_string())?;
+            captures.push(match c {
+                Value::Undef => c,
+                _ => host::to_string_value(&c)?,
+            });
+        }
+        out.push(UserMatch {
+            matched,
+            position: byte_of_index(s, U16Index::new(index.min(utf16::len(s)))),
+            captures,
+            groups: read("groups")?,
+            result,
+        });
+        if !global {
+            return Ok(out);
+        }
+        if empty {
+            let at = number(&crate::builtins::get_property(r, "lastIndex")?).max(0.0) as usize;
+            set_last_index(r, U16Index::new(at + 1));
+        }
+    }
+}
+
+/// `@@replace` over the results of a script's own `exec`.
+fn replace_user_matches(s: &str, found: Vec<UserMatch>, repl: &Value) -> Result<Value, String> {
+    let is_fn = with_host(|h| host::is_callable(h, repl));
+    let mut out = String::new();
+    let mut last = 0usize;
+    for m in found {
+        let replacement = if is_fn {
+            let mut args = vec![with_host(|h| h.new_str(m.matched.clone()))];
+            args.extend(m.captures);
+            args.push(Value::Float(index_of_byte(s, m.position).get() as f64));
+            args.push(with_host(|h| h.new_str(s)));
+            if !matches!(m.groups, Value::Undef) {
+                args.push(m.groups);
+            }
+            let r = host::invoke(repl, args, None)?;
+            let r = host::to_string_value(&r)?;
+            with_host(|h| h.str_of(&r))
+        } else {
+            let captures: Vec<Option<String>> = m
+                .captures
+                .iter()
+                .map(|c| (!matches!(c, Value::Undef)).then(|| with_host(|h| h.str_of(c))))
+                .collect();
+            let end = (m.position + m.matched.len()).min(s.len());
+            let named = |n: &str| match crate::builtins::get_property(&m.groups, n) {
+                Ok(Value::Undef) | Err(_) => None,
+                Ok(v) => Some(with_host(|h| h.str_of(&v))),
+            };
+            expand_replacement(
+                &with_host(|h| h.str_of(repl)),
+                &Substitution {
+                    matched: &m.matched,
+                    before: &s[..m.position],
+                    after: s.get(end..).unwrap_or(""),
+                    captures: &captures,
+                    named: (!matches!(m.groups, Value::Undef)).then_some(&named),
+                },
+            )
+        };
+        if m.position >= last {
+            out.push_str(&s[last..m.position]);
+            out.push_str(&replacement);
+            last = (m.position + m.matched.len()).min(s.len());
+        }
+    }
+    out.push_str(s.get(last..).unwrap_or(""));
+    Ok(with_host(|h| h.new_str(out)))
+}
+
 /// `str.replace(re, repl)` / `str.replaceAll(re, repl)`. `repl` is either a string
 /// (with `$1`/`$&`/`` $` ``/`$'`/`$<name>`/`$$` patterns) or a function replacer.
 pub fn str_replace_regex(
@@ -1725,8 +1968,12 @@ pub fn str_replace_regex(
     let Some((re, global, sticky, last_index)) = regexp_snapshot(re_val) else {
         return Ok(with_host(|h| h.new_str(s.to_string())));
     };
+    if let Some(exec) = user_exec(re_val)? {
+        let found = user_exec_all(re_val, &exec, s, global, U16Index::ZERO)?;
+        return replace_user_matches(s, found, repl);
+    }
     let replace_all = all || global;
-    let has_named_groups = re.capture_names().flatten().next().is_some();
+    let has_named_groups = !re.group_names().is_empty();
     let is_fn = with_host(|h| host::is_callable(h, repl));
 
     let mut out = String::new();
@@ -1754,6 +2001,14 @@ pub fn str_replace_regex(
     } else {
         collect_matches(&re, s, 0, false)
     };
+    let used = if replace_all {
+        found.last()
+    } else {
+        found.first()
+    };
+    if let Some(m) = used.and_then(|c| c.get(0)) {
+        note_match(&re, s, m.start());
+    }
     for caps in found {
         let m = caps.get(0).unwrap();
         out.push_str(&s[last..m.start()]);
@@ -1776,10 +2031,23 @@ pub fn str_replace_regex(
                 call_args.push(groups);
             }
             let r = host::invoke(repl, call_args, None)?;
+            let r = host::to_string_value(&r)?;
             out.push_str(&with_host(|h| h.str_of(&r)));
         } else {
             let repl_str = with_host(|h| h.str_of(repl));
-            out.push_str(&expand_replacement(&repl_str, &caps, s, has_named_groups));
+            let text = |m: Match| m.as_str().to_string();
+            let captures: Vec<_> = (1..caps.len()).map(|i| caps.get(i).map(text)).collect();
+            let named = |n: &str| caps.name(n).map(text);
+            out.push_str(&expand_replacement(
+                &repl_str,
+                &Substitution {
+                    matched: m.as_str(),
+                    before: &s[..m.start()],
+                    after: &s[m.end()..],
+                    captures: &captures,
+                    named: has_named_groups.then_some(&named),
+                },
+            ));
         }
         last = m.end();
         count += 1;
@@ -1798,11 +2066,10 @@ pub fn str_replace_regex(
     Ok(with_host(|h| h.new_str(out)))
 }
 
-/// Expand a replacement template's `$` patterns against a match.
 /// The `groups` object for a match — `OrdinaryObjectCreate(null)` carrying each
 /// named capture (22.2.7.2 step 30), or `None` when the pattern names none.
 fn named_groups_object(re: &Engine, caps: &Caps) -> Option<Value> {
-    let names: Vec<&str> = re.capture_names().flatten().collect();
+    let names = re.group_names();
     if names.is_empty() {
         return None;
     }
@@ -1822,11 +2089,26 @@ fn named_groups_object(re: &Engine, caps: &Caps) -> Option<Value> {
     }))
 }
 
-fn expand_replacement(templ: &str, caps: &Caps, s: &str, has_named_groups: bool) -> String {
+/// The text of a named capture, if the group took part in the match.
+type NamedLookup<'a> = &'a dyn Fn(&str) -> Option<String>;
+
+/// What `GetSubstitution` (22.1.3.19.1) expands a template against.
+struct Substitution<'a> {
+    matched: &'a str,
+    before: &'a str,
+    after: &'a str,
+    /// Captures from `$1` on.
+    captures: &'a [Option<String>],
+    /// Looks up `$<name>`; `None` when the pattern has no named groups.
+    named: Option<NamedLookup<'a>>,
+}
+
+/// Expand a replacement template's `$` patterns against a match.
+fn expand_replacement(templ: &str, m: &Substitution) -> String {
     let chars: Vec<char> = templ.chars().collect();
     let mut out = String::new();
     let mut i = 0;
-    let whole = caps.get(0).unwrap();
+    let groups = m.captures.len() + 1;
     while i < chars.len() {
         if chars[i] == '$' && i + 1 < chars.len() {
             let n = chars[i + 1];
@@ -1836,43 +2118,37 @@ fn expand_replacement(templ: &str, caps: &Caps, s: &str, has_named_groups: bool)
                     i += 2;
                 }
                 '&' => {
-                    out.push_str(whole.as_str());
+                    out.push_str(m.matched);
                     i += 2;
                 }
                 '`' => {
-                    out.push_str(&s[..whole.start()]);
+                    out.push_str(m.before);
                     i += 2;
                 }
                 '\'' => {
-                    out.push_str(&s[whole.end()..]);
+                    out.push_str(m.after);
                     i += 2;
                 }
                 // `$<name>` is a named-group reference only when the pattern has
                 // named groups (22.1.3.19.1 GetSubstitution): without any, `$<`
                 // is literal text, and so is `$<` with no closing `>`.
-                '<' if has_named_groups && chars[i + 2..].contains(&'>') => {
+                '<' if m.named.is_some() && chars[i + 2..].contains(&'>') => {
                     let close = i + 2 + chars[i + 2..].iter().position(|c| *c == '>').unwrap_or(0);
                     let name: String = chars[i + 2..close].iter().collect();
-                    if let Some(m) = caps.name(&name) {
-                        out.push_str(m.as_str());
-                    }
+                    out.push_str(&m.named.and_then(|f| f(&name)).unwrap_or_default());
                     i = close + 1;
                 }
                 d if d.is_ascii_digit() => {
                     // `$1`..`$99`: prefer a two-digit group if it exists.
                     let d2 = chars.get(i + 2).copied().filter(|c| c.is_ascii_digit());
                     let two = d2.and_then(|c2| format!("{d}{c2}").parse::<usize>().ok());
-                    if let Some(gi) = two.filter(|gi| *gi < caps.len()) {
-                        if let Some(g) = caps.get(gi) {
-                            out.push_str(g.as_str());
-                        }
+                    if let Some(gi) = two.filter(|gi| (1..groups).contains(gi)) {
+                        out.push_str(m.captures[gi - 1].as_deref().unwrap_or(""));
                         i += 3;
                     } else {
                         let gi = d.to_digit(10).unwrap() as usize;
-                        if gi >= 1 && gi < caps.len() {
-                            if let Some(g) = caps.get(gi) {
-                                out.push_str(g.as_str());
-                            }
+                        if gi >= 1 && gi < groups {
+                            out.push_str(m.captures[gi - 1].as_deref().unwrap_or(""));
                             i += 2;
                         } else {
                             out.push('$');

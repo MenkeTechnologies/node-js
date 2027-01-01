@@ -1,0 +1,53 @@
+a[B]cb a[Ba]c[Babc] [ 'B', index: 1, input: 'abcb', groups: undefined ] [ 'B', 'B' ] 2 true [
+  [ 'B', index: 1, input: 'abab', groups: undefined ],
+  [ 'B', index: 3, input: 'abab', groups: undefined ]
+]
+exec 0
+exec 2
+exec 4
+exec 0
+exec 2
+exec 4
+exec 0
+<a110a1a2><a222a1a2> [ 'a1', 'a2' ] 1
+h(q|K|)e(q|K|)llo
+true 1 b true 1b 1b b a  a1b a1b
+f00 bar fo
+v
+false k
+Z undefined null Y
+a$00|$01|$1|bc a$00|b|b0|$2|$001c
+[a][b] [
+  'bb',
+  undefined,
+  'b',
+  index: 0,
+  input: 'bb',
+  groups: [Object: null prototype] { q: 'b' }
+] [Object: null prototype] { q: [ 0, 1 ] }
+[ 'b', 'a' ]
+2024 { m: '05' }
+[ 'g2', true ]
+[ 'p1', true ]
+[ 'ptrue', true, 'S/a/F', 'F' ]
+[ [ 'a', index: 0, input: 'a', groups: undefined ], true ]
+[ true, true ]
+[ 1, true, 'I1970-01-01T00:00:00.000Z' ]
+[ 'a0', true ]
+EError: q
+[ 'ay', 'xy' ]
+[ M(2) [Set] { 2, 4 }, true, true ]
+[ 'a', index: 0, input: 'a', groups: undefined ]
+undefined
+2
+2
+true
+Promise { <pending> }
+0
+[ 'A1,2', '1,2' ]
+[ 'DThu', 1 ]
+[object Map]
+[ '[object Object]', true ]
+ffn
+o[object Object]
+sclass S

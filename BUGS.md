@@ -3498,7 +3498,7 @@ Pinned in `tests/language_parity.rs` (`console_dir_spreads_its_options_over_cust
 | `Object.getOwnPropertyNames(Date.prototype).length` | `48` (`toTemporalInstant`) | `47` — `Temporal` is not implemented (`examples/protolistings.js`) |
 | `util.inspect('x', {colors: true})` | `\x1b[32m'x'\x1b[39m` | `'x'` — the inspector has no stylize pass |
 | `Readable.from(['ab']).pipe(new PassThrough()).on('data', …)`; `pipe` into a `Writable`; `push` after `pipe` | `ab`; `finish`; the pushed chunk | nothing; no `finish`; nothing — `src/stdlib/stream.rs` is a best-effort native model (no flowing/paused modes, `pipe` copies the queue once). The fix is a port of `lib/internal/streams` like `webstreams.js` |
-| `const s = 1; new Function('return typeof s')()`, `(0, eval)('typeof module')` | `undefined` — global code does not see the entry module's scope | `number` / `object`: the entry script's top-level bindings live in the global scope |
+| `const s = 1; (0, eval)('typeof module')` | `undefined` — global code does not see the entry module's scope | `object`: the entry script's top-level bindings live in the global scope |
 | `{ using x = { [Symbol.dispose]() {} } }`, `DisposableStack`, `SuppressedError` | supported | `SyntaxError`; `undefined` |
 
 ## FIXED in round 26 — verified against node v26.12.1
@@ -3598,3 +3598,27 @@ replayed by `tests/reference_cases.rs`.
 | `u = new Uint8Array(2); u.length = 5` | ignored (strict: a TypeError, as for `Map.prototype.size`) | `u` became five elements long |
 | `u.foo = 'x'; Object.keys(u)`, `console.log(u)` on a typed array or Buffer | `[ '0', '1', 'foo' ]`, `Uint8Array(2) [ 0, 0, foo: 'x' ]` | the property was listed nowhere |
 | `console.log` of a Date, RegExp, boxed primitive, `WeakMap` or `ArrayBuffer` subclass, and of own properties on a Promise, `WeakMap` or `ArrayBuffer` | `D 1970-…`, `R /a/`, `[String (St): 'ab']`, `W [WeakMap] { … }` | the base class name; the properties were dropped |
+| `for (const x;;) {}`, `for (let a, b of [])`, `class A { constructor() { super() } }`, `class A { get constructor() {} }`, `try {}`, `[...a, b] = c`, a newline before `=>` | `SyntaxError` | accepted; the first looped forever |
+| `const { ...r } = null`, `(({ ...r }) => {})()`, a `for`/`catch` head destructuring `undefined` | `Cannot destructure 'null' as it is null.` | bound an empty object |
+| `/(?<a>x)\|(?<a>y)/.exec('y').groups.a` | `y` | `undefined` |
+| `/(b)/.test('abc'); RegExp.$1`, `RegExp.lastMatch`, `` RegExp['$`'] `` | `b`, `b`, `a` | `undefined` |
+| a RegExp subclass or instance with its own `exec`, used by `replace`, `match`, `matchAll`, `search` | the override runs | ignored |
+| `'a'.replace('a', () => ({ toString: () => 'x' }))` | `x` | `[object Object]` |
+| `[].map(5)`, `[1].reduce(5)`, `new Uint8Array(0).forEach(5)` | `TypeError: number 5 is not a function` | returned |
+| `[1].map(2)`; `Object.freeze([1]).push(2)`; `String.raw()`; `new WeakRef(1)` | `number 2 is not a function`; `Cannot add property 1, object is not extensible`; TypeErrors | other wordings, or no error |
+| `fs.mkdirSync('a/b/c', { recursive: true })` | the first directory created | `undefined` |
+| `fs.rmSync(dir)` without `recursive`; `fs.cpSync(dir, d)` | `ERR_FS_EISDIR` | an empty directory was removed; a plain `EISDIR` |
+| `fs.readFileSync(f, 'bogus')`, `fs.writeFileSync(f, 5)`, `fs.readFile(f)` | `ERR_INVALID_ARG_VALUE`; `ERR_INVALID_ARG_TYPE` twice | decoded as UTF-8; wrote `5`; ignored |
+
+### Still open — found in round 29, not fixed
+
+| Case | node v26.15.1 | node-js |
+|---|---|---|
+| `fs.rmSync(dir)` | a `SystemError` with `info`, `errno`, `syscall`, `path` | an `Error` with the same `code` and message |
+| `for (let in {})`, `for (let let of [])`, sloppy `for (var i = 0 in {})` | accepted; SyntaxError; accepted | SyntaxError; accepted; SyntaxError |
+| `[a, ...b,] = []`, a bare `enum` | `SyntaxError` | accepted |
+| `/^.$/.test('\u{1F600}')`; `/\p{RGI_Emoji}/v` | `false`; supported | `true`; `SyntaxError` |
+| `class F extends Function {}`; `console.log(new F)` | `[Function: anonymous] F` | `[Function: anonymous]` |
+| `Object.getPrototypeOf(Object.getPrototypeOf(function* () {})) === Function.prototype` | `true` | `false` |
+| `new ArrayBuffer(8, { maxByteLength: 16 })` under a length-tracking view, and in `console.log` | tracks `resize`; no `maxByteLength` line | fixed length; printed |
+| `node -e 'const s = 1; console.log(new Function("return s")())'` | `1` | `ReferenceError: Cannot access 's' before initialization` |

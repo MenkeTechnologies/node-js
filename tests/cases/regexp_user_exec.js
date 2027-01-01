@@ -1,0 +1,38 @@
+const t=(...a)=>console.log(...a);
+class R extends RegExp{exec(s){const m=super.exec(s);if(m)m[0]=m[0].toUpperCase();return m}}
+t('abcb'.replace(new R('b'),'[$&]'),'abcb'.replace(new R('b','g'),'[$&$`]'),'abcb'.match(new R('b')),'abcb'.match(new R('b','g')),'abc'.search(new R('c')),new R('b').test('b'),[...'abab'.matchAll(new R('b','g'))]);
+const r=/a(.)/g;r.exec=function(s){t('exec',this.lastIndex);return RegExp.prototype.exec.call(this,s)};t('a1a2'.replace(r,(m,x,i,s)=>`<${m}${x}${i}${s}>`),'a1a2'.match(r),'xa1'.search(r));
+let n=0;const z=/x/g;z.exec=()=>n++<2?{0:'',index:n,length:2,1:'q',groups:{k:'K'}}:null;t('hello'.replace(z,'($1|$<k>|$&)'));
+t(/(\d)(\w)?/.test('a1b'),RegExp.$1,RegExp.$2,RegExp.$3==='',RegExp.lastMatch,RegExp['$&'],RegExp.lastParen,RegExp.leftContext,RegExp.rightContext,RegExp.input,RegExp.$_);
+t('foo bar'.replace(/o/g,'0'),RegExp.leftContext);t('k=v'.match(/(\w)=(\w)/)&&RegExp.$2);t(/nomatch/.test('k'),RegExp.$1);
+t('a'.replace(/a/,()=>({toString(){return 'Z'}})),'a'.replace(/a/,()=>undefined),'a'.replace(/a/,()=>null),'a'.replace('a',()=>({toString(){return 'Y'}})));
+console.log('abc'.replace(/b/,'$00|$01|$1|$&'),'abc'.replace(/(b)/,'$00|$01|$10|$2|$001'));
+console.log('ab'.replace(/(?<x>b)|(?<x>a)/g,'[$<x>]'),/(?:(?<q>a)|(?<q>b))\k<q>/.exec('bb'),/(?<q>x)|(?<q>y)/d.exec('y').indices.groups);
+console.log(Object.keys(/(?<b>x)|(?<a>z)|(?<b>y)/.exec('y').groups));
+const {year,...rest}=/(?<year>\d{4})-(?<m>\d\d)|(?<m>\d\d)\/(?<year>\d{4})/.exec('05/2024').groups;console.log(year,rest);
+const t2=(f)=>{try{console.log(f())}catch(e){console.log(e.message)}};
+t2(()=>{class M extends Map{get(k){return 'g'+super.get(k)}};const m=new M([[1,2]]);return [m.get(1),m.get===M.prototype.get]});
+t2(()=>{class M extends Array{push(k){return 'p'+super.push(k)}};const m=new M();return [m.push(1),m.push===M.prototype.push]});
+t2(()=>{class M extends RegExp{test(k){return 'p'+super.test(k)} toString(){return 'S'+super.toString()} get flags(){return 'F'+super.flags}};const m=new M('a');return [m.test('a'),m.test===M.prototype.test,String(m),m.flags]});
+t2(()=>{class M extends RegExp{exec(k){return super.exec(k)}};const m=new M('a');return [m.exec('a'),m.test('a')]});
+t2(()=>{class M extends Promise{then(a,b){return super.then(a,b)}};const m=M.resolve(1);return [m.then(x=>x) instanceof M,m.then===M.prototype.then]});
+t2(()=>{class M extends Date{getTime(){return 1+super.getTime()} toISOString(){return 'I'+super.toISOString()}};const m=new M(0);return [m.getTime(),m.getTime===M.prototype.getTime,m.toISOString()]});
+t2(()=>{class M extends Uint8Array{at(i){return 'a'+super.at(i)}};const m=new M(2);return [m.at(0),m.at===M.prototype.at]});
+t2(()=>{class M extends Error{toString(){return 'E'+super.toString()}};return String(new M('q'))});
+
+t2(()=>{class M extends String{at(i){return 'a'+super.at(i)}};return [new M('xy').at(1),`${new M('xy')}`]});
+t2(()=>{class M extends Set{add(i){return super.add(i*2)} has(i){return super.has(i)}};const m=new M([1,2]);return [m,m.has(4),m.has===M.prototype.has]});
+t2(()=>{const r=/a/;r.exec=function(s){return RegExp.prototype.exec.call(this,s)};return r.exec('a')});
+t2(()=>{const r=new Map;r.get=function(s){return Map.prototype.get.call(this,s)};return r.get('a')});
+t2(()=>{const r=[1];r.push=function(s){return Array.prototype.push.call(this,s)};return r.push('a')});
+t2(()=>{const r=[1];r.push=function(s){return Array.prototype.push.apply(this,arguments)};return r.push('a')});
+t2(()=>{const r=/a/;r.test=function(s){return RegExp.prototype.test.call(this,s)};return r.test('a')});
+t2(()=>{const r=Promise.resolve(1);r.then=function(a){return Promise.prototype.then.call(this,a)};return r.then(x=>x)});
+t2(()=>{const r=new Date(0);r.getTime=function(a){return Date.prototype.getTime.call(this,a)};return r.getTime()});
+t2(()=>{class M extends Array{toString(){return 'A'+super.toString()} toLocaleString(){return super.toLocaleString()}};return [String(M.of(1,2)),M.of(1,2).toLocaleString()]});
+t2(()=>{class M extends Date{toString(){return 'D'+super.toString().slice(0,3)} valueOf(){return super.valueOf()+1}};return [String(new M(0)),+new M(0)]});
+t2(()=>{class M extends Map{toString(){return super.toString()}};return String(new M)});
+t2(()=>{class M{toString(){return super.toString()} hasOwnProperty(k){return super.hasOwnProperty(k)}};const m=new M;m.a=1;return [String(m),m.hasOwnProperty('a')]});
+t2(()=>{class M extends Number{toString(r){return super.toString(r)+'n'}};return new M(255).toString(16)});
+t2(()=>{const o={toString(){return 'o'+super.toString()}};return String(o)});
+t2(()=>{class S{static toString(){return 's'+super.toString().slice(0,7)}};return String(S)});

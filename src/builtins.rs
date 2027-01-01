@@ -566,7 +566,18 @@ fn super_call_with(vm: &mut VM, args: Vec<Value>) -> Value {
 /// `super.name` — a method from the parent's prototype, or a getter's result.
 fn b_super_get(vm: &mut VM, _: u8) -> Value {
     let name = sval(&vm.pop());
-    match with_host(|h| h.super_resolve(&name)) {
+    // `Object.prototype` is the end of every chain the host walks; a builtin
+    // prototype before it (`RegExp.prototype.toString`) is not on that walk.
+    let from_object_proto = |v: &Value| {
+        with_host(
+            |h| matches!(h.get(v), Some(JsObj::Builtin(n)) if n.starts_with("@proto:Object:")),
+        )
+    };
+    let found = match with_host(|h| h.super_resolve(&name)) {
+        host::SuperRef::Data(v) if from_object_proto(&v) => host::SuperRef::Data(Value::Undef),
+        found => found,
+    };
+    match found {
         // The host walks only the property maps it owns. A member a builtin
         // prototype supplies natively — `Object.prototype.toString`, `Map
         // .prototype.get`, `Array.prototype.push` — is not in any of them, so
@@ -1445,10 +1456,7 @@ fn b_call_this(vm: &mut VM, argc: u8) -> Value {
     let callable = args.remove(0);
     let this = args.remove(0);
     let this = (!matches!(this, Value::Undef)).then_some(this);
-    let r = host::invoke(&callable, args, this).map_err(|e| {
-        let shown = with_host(|h| h.str_of(&callable));
-        host::name_call_site(vm, &shown, e)
-    });
+    let r = host::invoke(&callable, args, this).map_err(|e| name_callee(vm, &callable, e));
     finish(vm, r)
 }
 
@@ -1960,8 +1968,8 @@ pub fn get_property_recv(recv: &Value, name: &str, receiver: &Value) -> Result<V
     // must not shadow `Array.prototype.toString`.
     if matches!(
         kind,
-        Some(ObjKind::Map | ObjKind::Set | ObjKind::Promise | ObjKind::Array)
-    ) && name != "length"
+        Some(ObjKind::Map | ObjKind::Set | ObjKind::Promise | ObjKind::Array | ObjKind::RegExp)
+    ) && !matches!(name, "length" | "lastIndex")
         && name.parse::<usize>().is_err()
         && with_host(|h| h.fn_prop(recv, name)).is_none()
     {
@@ -3788,6 +3796,11 @@ pub fn namespace_property(ns: &str, name: &str) -> Value {
     {
         return with_host(|h| h.alloc(JsObj::Builtin(name.to_string())));
     }
+    if ns == "RegExp" {
+        if let Some(text) = crate::regexp::legacy_static(name) {
+            return with_host(|h| h.new_str(text));
+        }
+    }
     // `fn[util.promisify.custom]` on the builtins node gives a custom
     // promisified form (`setTimeout`, `fs.exists`, `child_process.exec`, …):
     // the same function `util.promisify(fn)` returns. The read answered
@@ -4678,6 +4691,11 @@ pub fn proto_method(recv: &Value, ctor_method: &str, args: Vec<Value>) -> Result
             _ => Err(crate::regexp::incompatible_receiver(method, recv)),
         };
     }
+    // The built-in method itself, not whatever overrides it on `recv`:
+    // `super.exec(s)` and `RegExp.prototype.exec.call(re, s)` come here.
+    if ctor == "RegExp" && crate::regexp::is_regexp_method(method) {
+        return crate::regexp::regexp_method(recv, method, args);
+    }
     // `Date.prototype[@@toPrimitive]` alone is generic: it accepts any object.
     if ctor == "Date" && method == "@@toPrimitive" {
         return date_to_primitive(recv, &args);
@@ -4835,6 +4853,11 @@ pub fn proto_method(recv: &Value, ctor_method: &str, args: Vec<Value>) -> Result
             ("Map" | "WeakMap", Some(ObjKind::Map)) => return map_method(recv, method, args),
             ("Set" | "WeakSet", Some(ObjKind::Set)) => return set_method(recv, method, args),
             ("Promise", Some(ObjKind::Promise)) => return promise_method(recv, method, args),
+            ("Function", Some(ObjKind::Func | ObjKind::Class | ObjKind::BoundFunc)) => {
+                if let Some(v) = function_builtin_method(recv, method, &args)? {
+                    return Ok(v);
+                }
+            }
             _ => {}
         }
     }
@@ -5406,14 +5429,14 @@ fn display_key(name: &str) -> String {
 }
 
 fn write_refused(recv: &Value, name: &str) -> String {
+    let extensible = with_host(|h| h.is_extensible(recv));
     // V8 reports an element refused by a fixed `length` as that `length`.
-    let name = if with_host(|h| h.past_fixed_length(recv, name)) {
+    let name = if extensible && with_host(|h| h.past_fixed_length(recv, name)) {
         "length"
     } else {
         name
     };
     let shown = display_key(name);
-    let extensible = with_host(|h| h.is_extensible(recv));
     // Which of the two messages applies turns on whether the key already
     // EXISTS. Every shape that keeps its own properties in the fn-prop side
     // table answered a blanket `true` here, so adding a key to a frozen
@@ -7198,6 +7221,18 @@ fn b_build_args(vm: &mut VM, argc: u8) -> Value {
 
 // ── calls ──────────────────────────────────────────────────────────────────────
 
+/// A failed call through a value, with the callee as the source wrote it in
+/// place of the value's own description.
+fn name_callee(vm: &VM, callee: &Value, e: String) -> String {
+    // An error out of a callable's own body is about some other value.
+    if with_host(|h| host::is_callable(h, callee)) {
+        return e;
+    }
+    let described = host::not_a_function_message(callee);
+    let subject = described.trim_end_matches(" is not a function");
+    host::name_call_site(vm, subject, e)
+}
+
 fn b_call(vm: &mut VM, argc: u8) -> Value {
     note_site(vm);
     let mut args = pop_n(vm, argc as usize);
@@ -7206,11 +7241,9 @@ fn b_call(vm: &mut VM, argc: u8) -> Value {
     // A bare name that resolved to a non-callable reports the VALUE
     // (`undefined is not a function`); node names the identifier. Resolving it
     // again to learn what the message said costs nothing off the error path.
-    let r = r.map_err(|e| {
-        let shown = global_binding(&name)
-            .map(|v| with_host(|h| h.str_of(&v)))
-            .unwrap_or_default();
-        host::name_call_site(vm, &shown, e)
+    let r = r.map_err(|e| match global_binding(&name) {
+        Some(v) => name_callee(vm, &v, e),
+        None => host::name_call_site(vm, "", e),
     });
     finish(vm, r)
 }
@@ -7270,10 +7303,7 @@ fn b_call_value(vm: &mut VM, argc: u8) -> Value {
     // The callee here is an expression, not a name, so the message it produced
     // describes the VALUE (`undefined is not a function`); node names the
     // expression. Same site table, keyed on that rendering.
-    let r = r.map_err(|e| {
-        let shown = with_host(|h| h.str_of(&callable));
-        host::name_call_site(vm, &shown, e)
-    });
+    let r = r.map_err(|e| name_callee(vm, &callable, e));
     finish(vm, r)
 }
 
@@ -9009,7 +9039,9 @@ fn bigint_as_n(unsigned: bool, args: &[Value]) -> Result<Value, String> {
 /// interleaved with the substitutions.
 fn string_raw(args: &[Value]) -> Result<Value, String> {
     let call_site = arg0(args);
+    require_object_coercible(&call_site)?;
     let raw = get_property(&call_site, "raw")?;
+    require_object_coercible(&raw)?;
     let raws = with_host(|h| h.iter_vec(&raw)).unwrap_or_default();
     let mut out = String::new();
     for (i, r) in raws.iter().enumerate() {
@@ -10627,6 +10659,12 @@ fn array_from(args: Vec<Value>) -> Result<Value, String> {
     // 23.1.2.1 step 4: `GetMethod(items, @@iterator)`. Reading it off a nullish
     // value throws; a method that is present but not callable throws; only an
     // ABSENT one (undefined/null) selects the array-like path.
+    let mapper = args.get(1).filter(|f| !matches!(f, Value::Undef));
+    if let Some(f) = mapper {
+        if !with_host(|h| host::is_callable(h, f)) {
+            return Err(host::type_error(&host::not_a_function_message(f)));
+        }
+    }
     if with_host(|h| h.is_nullish(&src)) {
         return Err(host::type_error(&not_iterable_typed(&src)));
     }
@@ -10637,7 +10675,7 @@ fn array_from(args: Vec<Value>) -> Result<Value, String> {
             "%Array%.from requires that the property of the first argument, items[Symbol.iterator], when exists, be a function",
         ));
     }
-    if let Some(cb) = args.get(1).cloned() {
+    if let Some(cb) = mapper.cloned() {
         // Stepped, not drained: the mapper runs per element as the iterator
         // yields it (23.1.2.1 step 6.e). Materializing the whole sequence first
         // meant `Array.from(infiniteIterator, fn)` never reached the mapper at
@@ -11956,6 +11994,7 @@ fn call_replacer(repl: &Value, pat: &str, offset: usize, s: &str) -> Result<Stri
     let m = with_host(|h| h.new_str(pat.to_string()));
     let str_arg = with_host(|h| h.new_str(s.to_string()));
     let r = host::invoke(repl, vec![m, Value::Float(offset as f64), str_arg], None)?;
+    let r = host::to_string_value(&r)?;
     Ok(with_host(|h| h.str_of(&r)))
 }
 
@@ -13075,6 +13114,22 @@ fn array_generic(recv: &Value, method: &str, args: Vec<Value>) -> Result<Value, 
     Ok(out)
 }
 
+/// The `Array.prototype` methods whose first argument must be callable.
+pub(crate) const ARRAY_CALLBACK_METHODS: &[&str] = &[
+    "every",
+    "filter",
+    "find",
+    "findIndex",
+    "findLast",
+    "findLastIndex",
+    "flatMap",
+    "forEach",
+    "map",
+    "reduce",
+    "reduceRight",
+    "some",
+];
+
 /// `Array.prototype.<name>` on `recv`.
 ///
 /// `this_value` is what a callback receives as its third argument and what a
@@ -13088,6 +13143,14 @@ fn array_method_on(
     args: Vec<Value>,
 ) -> Result<Value, String> {
     let args = coerce_numeric_args(ARRAY_METHOD_NUMERIC_ARGS, name, args)?;
+    // The callback is checked before the first element is visited, so an empty
+    // array refuses a bad one too.
+    if ARRAY_CALLBACK_METHODS.contains(&name) {
+        let cb = arg0(&args);
+        if !with_host(|h| host::is_callable(h, &cb)) {
+            return Err(host::type_error(&host::not_a_function_message(&cb)));
+        }
+    }
     match name {
         "push" => {
             // A receiver that could refuse the appends or the `length` write
@@ -15561,11 +15624,7 @@ fn reject_non_object_weak_key(recv: &Value, key: &Value, kind: &str) -> Result<(
     if !weak {
         return Ok(());
     }
-    let is_object = with_host(|h| match key {
-        Value::Obj(_) => !h.is_null(key) && h.as_str(key).is_none() && h.as_bigint(key).is_none(),
-        _ => false,
-    });
-    if is_object {
+    if crate::stdlib::typedarray::can_be_held_weakly(key) {
         return Ok(());
     }
     Err(host::type_error(if kind == "WeakMap" {
@@ -18149,25 +18208,11 @@ fn promise_try(args: Vec<Value>) -> Result<Value, String> {
     // A non-callable argument REJECTS, it does not throw: `Promise.try(5)`
     // returns a rejected promise, so the surrounding `try` never sees it.
     if !with_host(|h| host::is_callable(h, &f)) {
-        // Node names the TYPE alongside the value — `number 5 is not a
-        // function` — which the ordinary call-site message does not. A plain
-        // object and a symbol name only the type; `null` names both.
-        let shown = with_host(|h| {
-            let kind = h.type_of(&f);
-            match kind {
-                "undefined" => "undefined".to_string(),
-                "symbol" | "bigint" => kind.to_string(),
-                "object" if h.is_null(&f) => "object null".to_string(),
-                "object" => "object".to_string(),
-                "string" => format!("string \"{}\"", h.str_of(&f)),
-                _ => format!("{kind} {}", h.str_of(&f)),
-            }
-        });
+        let message = host::type_error(&host::not_a_function_message(&f));
         let p = with_host(|h| h.new_promise());
         let id = with_host(|h| h.promise_id(&p).unwrap());
         let reject = make_builtin(format!("@@preject:{id}"));
-        let err =
-            with_host(|h| synth_error(h, &host::type_error(&format!("{shown} is not a function"))));
+        let err = with_host(|h| synth_error(h, &message));
         host::invoke(&reject, vec![err], None)?;
         return Ok(p);
     }

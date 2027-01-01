@@ -30,9 +30,11 @@ macro_rules! cases {
 }
 
 cases! {
+    callback_errors
     destructure_nullish
     early_errors
     fs_arguments
+    regexp_user_exec
     class_private_names
     byte_view_own_properties
     class_super_home

@@ -1781,6 +1781,19 @@ pub fn instance_call(recv: &Value, method: &str, args: &[Value]) -> Result<Value
     ) {
         return base64_instance_call(recv, method, args);
     }
+    if crate::builtins::ARRAY_CALLBACK_METHODS.contains(&method) {
+        let cb = args.first().cloned().unwrap_or(Value::Undef);
+        if !with_host(|h| crate::host::is_callable(h, &cb)) {
+            // V8 words `map`'s refusal by value, the others' by type and value.
+            return Err(crate::host::type_error(&match method {
+                "map" => format!(
+                    "{} is not a function",
+                    crate::builtins::no_side_effects_string_pub(&cb)
+                ),
+                _ => crate::host::not_a_function_message(&cb),
+            }));
+        }
+    }
     let kind = kind_of(recv);
     // Elements travel as `Value`, not `f64`: a 64-bit view's are BigInts, and
     // rounding them through a double is exactly the loss those views exist to
@@ -2123,6 +2136,9 @@ pub fn set_source_bytes(arg: Option<&Value>) -> Result<Vec<u8>, String> {
 
 pub fn construct_weakref(args: &[Value]) -> Result<Value, String> {
     let target = args.first().cloned().unwrap_or(Value::Undef);
+    if !can_be_held_weakly(&target) {
+        return Err(crate::host::type_error("WeakRef: invalid target"));
+    }
     Ok(with_host(|h| {
         let mut m = IndexMap::new();
         m.insert("@@native".into(), h.new_str("WeakRef"));
@@ -2155,6 +2171,14 @@ pub fn weakref_call(recv: &Value, method: &str) -> Result<Value, String> {
 
 /// Whether `v` is an Object (a valid `register` target / unregister token) — a
 /// heap value that is not one of the primitive-wrapper heap variants.
+/// `CanBeHeldWeakly` (9.14): an object, or a symbol not made by `Symbol.for`.
+pub fn can_be_held_weakly(v: &Value) -> bool {
+    is_object_value(v)
+        || with_host(|h| {
+            h.type_of(v) == "symbol" && matches!(h.symbol_registry_key(v), Value::Undef)
+        })
+}
+
 fn is_object_value(v: &Value) -> bool {
     matches!(v, Value::Obj(_))
         && with_host(|h| {
@@ -2195,7 +2219,7 @@ pub fn finalization_registry_call(
             let target = args.first().cloned().unwrap_or(Value::Undef);
             let held = args.get(1).cloned().unwrap_or(Value::Undef);
             let token = args.get(2).cloned().unwrap_or(Value::Undef);
-            if !is_object_value(&target) {
+            if !can_be_held_weakly(&target) {
                 // V8's wording is `invalid target`; the "must be an object"
                 // phrasing was this file's own, not any engine's.
                 return Err(crate::host::type_error(
