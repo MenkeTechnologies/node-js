@@ -131,6 +131,9 @@ struct Parser {
     /// initialiser or a static block, and an arrow inside one. An `eval`'s
     /// source starts out true, since it may be running inside a method.
     super_ok: bool,
+    /// Whether `super(…)` is allowed: in a derived class's constructor and the
+    /// arrows inside it.
+    super_call_ok: bool,
     /// Whether a `return` is legal here: inside a function body, or at the top
     /// of a file (which Node wraps in one). An `eval`'s top level is not.
     in_function: bool,
@@ -195,6 +198,7 @@ fn parse_source(
         labels: Vec::new(),
         strict: false,
         super_ok: allow_super,
+        super_call_ok: allow_super,
         in_function: !in_eval,
         cover_init: Vec::new(),
         in_binding: false,
@@ -267,6 +271,7 @@ pub fn parse_module(src: &str) -> Result<Vec<Stmt>, String> {
         labels: Vec::new(),
         strict: true,
         super_ok: false,
+        super_call_ok: false,
         in_function: false,
         cover_init: Vec::new(),
         in_binding: false,
@@ -317,6 +322,7 @@ impl Parser {
         p.in_async = self.in_async;
         p.strict = self.strict;
         p.super_ok = self.super_ok;
+        p.super_call_ok = self.super_call_ok;
         p.in_function = self.in_function;
         p.module = self.module;
         if !self.class_scopes.is_empty() {
@@ -567,11 +573,13 @@ impl Parser {
         false
     }
 
-    /// Run `f` with `super` allowed or not.
+    /// Run `f` with `super.x` allowed or not, and `super(…)` not.
     fn with_super<T>(&mut self, ok: bool, f: impl FnOnce(&mut Self) -> T) -> T {
         let saved = std::mem::replace(&mut self.super_ok, ok);
+        let saved_call = std::mem::replace(&mut self.super_call_ok, false);
         let out = f(self);
         self.super_ok = saved;
+        self.super_call_ok = saved_call;
         out
     }
 
@@ -755,6 +763,10 @@ impl Parser {
                         || self.is_kw("async") && self.peek_kw(1, "function"))
                 {
                     Err("SyntaxError: In strict mode code, functions can only be declared at top level or inside a block.".to_string())
+                } else if self.is_kw("function")
+                    && matches!(self.toks.get(self.pos + 1).map(|t| &t.tok), Some(Tok::Punct(p)) if p == "*")
+                {
+                    Err("SyntaxError: Generators can only be declared at the top level or inside a block.".to_string())
                 } else {
                     self.parse_stmt()
                 };
@@ -1197,12 +1209,13 @@ impl Parser {
         self.expect_punct("{")?;
         // 11.2.2: every part of a class is strict code.
         let outer_strict = std::mem::replace(&mut self.strict, true);
+        let derived = parent.is_some();
         let mut members = Vec::new();
         while !self.is_punct("}") && !self.at_eof() {
             if self.eat_punct(";") {
                 continue; // stray semicolons between members
             }
-            let member = self.with_super(true, |p| p.parse_class_member());
+            let member = self.with_super(true, |p| p.parse_class_member(derived));
             let member = match member {
                 Ok(m) => m,
                 Err(e) => {
@@ -1256,7 +1269,7 @@ impl Parser {
 
     /// Parse one class member: `[static] [get|set|async|*] name(params){…}` or a
     /// `[static] name [= init];` field.
-    fn parse_class_member(&mut self) -> Result<ClassMember, String> {
+    fn parse_class_member(&mut self, derived: bool) -> Result<ClassMember, String> {
         let is_static = self.is_kw("static") && !self.peek_is_member_punct(1) && {
             self.advance();
             true
@@ -1354,10 +1367,20 @@ impl Parser {
             });
         }
         // A method / accessor / constructor.
-        let is_ctor = !is_static
-            && !computed
-            && matches!(&key, Expr::Str(s) if s == "constructor")
-            && kind == MemberKind::Method;
+        let is_ctor = !is_static && !computed && matches!(&key, Expr::Str(s) if s == "constructor");
+        if is_ctor {
+            let what = match kind {
+                MemberKind::Get | MemberKind::Set => Some("an accessor"),
+                _ if is_generator => Some("a generator"),
+                _ if is_async => Some("an async method"),
+                _ => None,
+            };
+            if let Some(what) = what {
+                return Err(format!("SyntaxError: Class constructor may not be {what}"));
+            }
+            // `with_super` around the member restores the flag.
+            self.super_call_ok = derived;
+        }
         let params = self.parse_params()?;
         check_accessor_arity(kind, &params)?;
         self.check_params(&params, self.leading_use_strict(self.pos + 1), true)?;
@@ -1687,8 +1710,15 @@ impl Parser {
             _ => None,
         };
         // Empty init: `for (;;)`.
-        if decl_kind.is_none() && self.is_punct(";") {
+        if decl_kind.is_none() && self.is_punct(";") && !is_await {
             return self.parse_c_for(None);
+        }
+        // `for (async of …)` would read as the start of an async arrow.
+        if !is_await && self.is_kw("async") && self.peek_kw(1, "of") && !self.peek_is_arrow_after(2)
+        {
+            return Err(
+                "SyntaxError: The left-hand side of a for-of loop may not be 'async'.".to_string(),
+            );
         }
         // Parse the first binding/expression, then decide of/in vs C-style.
         let mut first_bound = Vec::new();
@@ -1699,6 +1729,9 @@ impl Parser {
         } else {
             self.parse_expr_no_in()?
         };
+        if is_await && !self.is_kw("of") {
+            return Err(self.unexpected());
+        }
         if self.is_kw("of") || self.is_kw("in") {
             // `for ({ a = 1 } of xs)`: the head is a pattern.
             self.cover_init.clear();
@@ -1729,7 +1762,7 @@ impl Parser {
         // C-style: reconstruct the init statement.
         let init_stmt = if let Some(k) = decl_kind {
             let init = if self.eat_punct("=") {
-                Some(self.parse_assign()?)
+                Some(self.parse_expr_no_in()?)
             } else {
                 None
             };
@@ -1741,7 +1774,7 @@ impl Parser {
             while self.eat_punct(",") {
                 let (target, bound) = self.parse_binding_target_at()?;
                 let init = if self.eat_punct("=") {
-                    Some(self.parse_assign()?)
+                    Some(self.parse_expr_no_in()?)
                 } else {
                     None
                 };
@@ -1751,16 +1784,18 @@ impl Parser {
                     bound,
                 });
             }
-            // `for (let a, b of …)` / `for (let a = 1 of …)` are for-of headers
-            // that carry more than a bare binding.
-            if self.is_kw("of") {
-                return Err(if decls.len() > 1 {
-                    "SyntaxError: Invalid left-hand side in for-of loop: Must have a single binding."
-                } else {
-                    "SyntaxError: for-of loop variable declaration may not have an initializer."
+            // `for (let a, b of …)` / `for (let a = 1 in …)` are for-of/for-in
+            // headers that carry more than a bare binding.
+            for head in ["of", "in"] {
+                if self.is_kw(head) {
+                    return Err(if decls.len() > 1 {
+                        format!("SyntaxError: Invalid left-hand side in for-{head} loop: Must have a single binding.")
+                    } else {
+                        format!("SyntaxError: for-{head} loop variable declaration may not have an initializer.")
+                    });
                 }
-                .to_string());
             }
+            self.check_declarators(&k, &decls)?;
             StmtKind::Decl { kind: k, decls }
         } else {
             // A non-declaration C-style init may be a comma sequence
@@ -1857,6 +1892,9 @@ impl Parser {
         } else {
             None
         };
+        if handler.is_none() && finalizer.is_none() {
+            return Err("SyntaxError: Missing catch or finally after try".to_string());
+        }
         Ok(StmtKind::Try {
             block,
             handler,
@@ -2480,6 +2518,9 @@ impl Parser {
                             return Err("SyntaxError: 'super' keyword unexpected here".to_string());
                         }
                         self.advance();
+                        if self.is_punct("(") && !self.super_call_ok {
+                            return Err("SyntaxError: 'super' keyword unexpected here".to_string());
+                        }
                         Ok(Expr::Super)
                     }
                     "class" => Ok(Expr::Class(Box::new(self.parse_class(false)?))),
@@ -2571,6 +2612,9 @@ impl Parser {
             if self.eat_punct("...") {
                 let e = self.parse_assign()?;
                 items.push(Expr::Spread(Box::new(e)));
+                if self.in_binding && self.is_punct(",") {
+                    return Err("SyntaxError: Rest element must be last element".to_string());
+                }
             } else {
                 items.push(self.parse_assign()?);
             }
@@ -2757,6 +2801,9 @@ impl Parser {
                 default,
                 rest,
             });
+            if rest && self.is_punct(",") {
+                return Err("SyntaxError: Rest parameter must be last formal parameter".to_string());
+            }
             if !self.eat_punct(",") {
                 break;
             }
@@ -2785,7 +2832,7 @@ impl Parser {
         // `ident => ...`
         if let Some(Tok::Ident(name)) = self.toks.get(base).map(|t| &t.tok) {
             if !is_keyword(name)
-                && matches!(self.toks.get(base + 1).map(|t| &t.tok), Some(Tok::Punct(p)) if p == "=>")
+                && matches!(self.toks.get(base + 1), Some(Token { tok: Tok::Punct(p), newline_before: false, .. }) if p == "=>")
             {
                 let name = name.clone();
                 if is_async {
@@ -2814,14 +2861,15 @@ impl Parser {
         if matches!(self.toks.get(base).map(|t| &t.tok), Some(Tok::Punct(p)) if p == "(") {
             if let Some(close) = self.matching_paren(base) {
                 let after = close + 1;
-                if matches!(self.toks.get(after).map(|t| &t.tok), Some(Tok::Punct(p)) if p == "=>")
+                if matches!(self.toks.get(after), Some(Token { tok: Tok::Punct(p), newline_before: false, .. }) if p == "=>")
                 {
                     if is_async {
                         self.advance(); // async
                     }
                     let params = self.parse_params()?;
-                    self.check_params(&params, false, true)?;
                     self.expect_punct("=>")?;
+                    let body_strict = self.is_punct("{") && self.leading_use_strict(self.pos + 1);
+                    self.check_params(&params, body_strict, true)?;
                     let body = self.parse_arrow_body(is_async)?;
                     return Ok(Some(Expr::Function {
                         params,
@@ -2913,6 +2961,7 @@ fn field_parser(src: &str, base: Option<u32>) -> Result<Parser, String> {
         labels: Vec::new(),
         strict: false,
         super_ok: false,
+        super_call_ok: false,
         in_function: true,
         cover_init: Vec::new(),
         in_binding: false,

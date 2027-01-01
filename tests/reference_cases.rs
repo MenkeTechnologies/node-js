@@ -30,6 +30,8 @@ macro_rules! cases {
 }
 
 cases! {
+    destructure_nullish
+    early_errors
     fs_arguments
     class_private_names
     byte_view_own_properties

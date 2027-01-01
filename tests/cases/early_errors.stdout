@@ -1,0 +1,92 @@
+for(const x;;){break} | Missing initializer in const declaration
+for(let {a};;){break} | Missing initializer in destructuring declaration
+for(const x=1,y;;){break} | Missing initializer in const declaration
+ok for(let a;;)break
+async()=>{for await(x in y);} | Unexpected token 'in'
+async()=>{for await(;;);} | Unexpected token ';'
+for(const x=1 of []); | for-of loop variable declaration may not have an initializer.
+for(let x,y in {}); | Invalid left-hand side in for-in loop: Must have a single binding.
+ok for(let of of [1]);
+ok for(let of;;)break
+for(1 of []); | Invalid left-hand side in for-loop
+ok for(f() in {});
+ok async()=>{for await(const x of y);}
+for(async of []); | The left-hand side of a for-of loop may not be 'async'.
+ok if(1)let
+x
+const a | Missing initializer in const declaration
+let a,a | Identifier 'a' has already been declared
+var a;let a | Identifier 'a' has already been declared
+let [a] | Missing initializer in destructuring declaration
+function f(a,a){"use strict"} | Duplicate parameter name not allowed in this context
+(a,a)=>1 | Duplicate parameter name not allowed in this context
+{function f(){} let f} | Identifier 'f' has already been declared
+"use strict";with({}){} | Strict mode code may not include a with statement
+"use strict";010 | Octal literals are not allowed in strict mode.
+"use strict";eval=1 | Unexpected eval or arguments in strict mode
+ok return
+break | Illegal break statement
+continue | Illegal continue statement: no surrounding iteration statement
+a:a:1 | Label 'a' has already been declared
+ok yield=1
+await 1 | await is only valid in async functions and the top level bodies of modules
+function*g(){yield
+*2} | Unexpected token '*'
+class A{constructor(){}constructor(){}} | A class may only have one constructor
+class A{get constructor(){}} | Class constructor may not be an accessor
+({a=1}) | Invalid shorthand property initializer
+({a:1,b}=1) | Invalid destructuring assignment target
+1=2 | Invalid left-hand side in assignment
+++1 | Invalid left-hand side expression in prefix operation
+a?.b=1 | Invalid left-hand side in assignment
+ok new.target
+import.meta | Cannot use 'import.meta' outside a module
+import x from "y" | Cannot use import statement outside a module
+export default 1 | Unexpected token 'export'
+"abc | Invalid or unexpected token
+/a | Invalid regular expression: missing /
+@ | Invalid or unexpected token
+#x | Private field '#x' must be declared in an enclosing class
+0b2 | Invalid or unexpected token
+1_ | Numeric separators are not allowed at the end of numeric literals
+1__0 | Only one underscore is allowed as numeric separator
+3in[] | Invalid or unexpected token
+3x | Invalid or unexpected token
+"\u{110000}" | Undefined Unicode code-point
+ok \u{61}bc
+super() | 'super' keyword unexpected here
+ok class A extends B{constructor(){super.x}}
+x?.`a` | Invalid tagged template on optional chain
+new a?.b() | Invalid optional chain from new expression
+ok delete x
+"use strict";delete x | Delete of an unqualified identifier in strict mode.
+({__proto__:1,__proto__:2}) | Duplicate __proto__ fields are not allowed in object literals
+if(1)class C{} | Unexpected token 'class'
+while(0)function f(){} | In non-strict mode code, functions can only be declared at top level, inside a block, or as the body of an if statement.
+label:function*g(){} | Generators can only be declared at the top level or inside a block.
+({get a(b){}}) | Getter must not have any formal parameters.
+({set a(){}}) | Setter must have exactly one formal parameter.
+({a(){super()}}) | 'super' keyword unexpected here
+try{} | Missing catch or finally after try
+switch(1){case 1:let a;case 2:let a} | Identifier 'a' has already been declared
+do 1 while(0) 2 | Unexpected token 'while'
+ok var a b
+ok <!-- x
+ok a
+++b
+let x = ; | Unexpected token ';'
+(1,) | Unexpected token ')'
+(...a,b)=>1 | Rest parameter must be last formal parameter
+(...a) | Unexpected token '...'
+({a}) => {"use strict"} | Illegal 'use strict' directive in function with non-simple parameter list
+throw
+1 | Illegal newline after throw
+var 1a | Invalid or unexpected token
+ok interface
+"use strict";interface | Unexpected strict mode reserved word
+ok let undefined
+? | Unexpected token '?'
+a??b||c | Unexpected token '||'
+-1**2 | Unary operator used immediately before exponentiation expression. Parenthesis must be used to disambiguate operator precedence
+ok async(x
+)=>x

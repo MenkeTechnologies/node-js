@@ -1400,8 +1400,12 @@ impl Compiler {
                 }
                 _ => return Err(format!("SyntaxError: {MSG}")),
             }
+        } else {
+            self.destructure_src = Some(".for".into());
         }
-        self.compile_bind(b, target, declare)
+        let r = self.compile_bind(b, target, declare);
+        self.destructure_src = None;
+        r
     }
 
     /// Emit `throw new <ctor>(<message>)` in place.
@@ -1562,6 +1566,8 @@ impl Compiler {
         {
             self.call_sites.push((at, src));
         }
+        // A pattern nested in this one has no source expression.
+        self.destructure_src = None;
         for it in items {
             match it {
                 // An elided target position (`const [a, , b] = xs`) still
@@ -1595,30 +1601,36 @@ impl Compiler {
         // a plain property names itself, a rest / computed key / empty pattern
         // does not, and one carrying a DEFAULT falls through to the ordinary
         // read error because the default is what reads it.
-        // A leading `.` marks a compiler-generated name (a parameter slot), which
-        // is not something the user wrote and must not be quoted back at them.
-        if let Some(src) = self.destructure_src.take().filter(|s| !s.starts_with('.')) {
-            let first = match props.first() {
-                Some(Prop::KeyValue {
-                    key: Expr::Str(k),
-                    value,
-                    computed: false,
-                }) if !matches!(value, Expr::Assign { .. }) => Some(k.clone()),
-                // A COMPUTED first key names nothing — evaluating it is what
-                // would fail — and neither does a rest or an empty pattern.
-                None | Some(Prop::Spread(_)) | Some(Prop::KeyValue { computed: true, .. }) => None,
-                // A first property carrying a DEFAULT falls through: the default
-                // is what performs the read, so node reports the read.
-                _ => return self.destructure_object_body(b, props, declare),
-            };
-            self.emit_destructure_guard(b, &src, first.as_deref());
+        let src = self.destructure_src.take();
+        let first = match props.first() {
+            Some(Prop::KeyValue {
+                key: Expr::Str(k),
+                value,
+                computed: false,
+            }) if !matches!(value, Expr::Assign { .. }) => Some(k.as_str()),
+            // A COMPUTED first key names nothing — evaluating it is what
+            // would fail — and neither does a rest or an empty pattern.
+            None | Some(Prop::Spread(_)) | Some(Prop::KeyValue { computed: true, .. }) => None,
+            // A first property carrying a DEFAULT falls through: the default
+            // is what performs the read, so node reports the read.
+            _ => return self.destructure_object_body(b, props, declare),
+        };
+        // A nested pattern names no source, and reading its first key reports
+        // the failure — unless it has no key to read.
+        if src.is_some() || matches!(props.first(), None | Some(Prop::Spread(_))) {
+            self.emit_destructure_guard(b, src.as_deref(), first);
         }
         self.destructure_object_body(b, props, declare)
     }
 
     /// `throw new TypeError(…)` when TOS is nullish, leaving TOS untouched
-    /// otherwise.
-    fn emit_destructure_guard(&mut self, b: &mut ChunkBuilder, src: &str, first: Option<&str>) {
+    /// otherwise. A parameter has no source text, so V8 shows its value.
+    fn emit_destructure_guard(
+        &mut self,
+        b: &mut ChunkBuilder,
+        src: Option<&str>,
+        first: Option<&str>,
+    ) {
         for (is_null, word) in [(true, "null"), (false, "undefined")] {
             b.emit(Op::Dup, 0);
             if is_null {
@@ -1628,11 +1640,20 @@ impl Compiler {
             }
             b.emit(Op::CallBuiltin(ops::STRICT_EQ, 2), 0);
             let ok = b.emit(Op::JumpIfFalse(0), 0);
-            let msg = match first {
-                Some(k) => {
+            let src = src.map(|s| match s {
+                _ if s.starts_with(PARAM_SLOT) && is_null => "object null",
+                _ if s.starts_with(PARAM_SLOT) => "undefined",
+                _ if s.starts_with(DEFAULTED_PARAM_SLOT) => {
+                    "(intermediate value)(intermediate value)(intermediate value)"
+                }
+                _ => s,
+            });
+            let msg = match (src, first) {
+                (Some(src), Some(k)) => {
                     format!("Cannot destructure property '{k}' of '{src}' as it is {word}.")
                 }
-                None => format!("Cannot destructure '{src}' as it is {word}."),
+                (Some(src), None) => format!("Cannot destructure '{src}' as it is {word}."),
+                (None, _) => format!("Cannot read properties of {word}"),
             };
             // A real `TypeError` instance, not a bare string — the handler
             // reads `e.constructor.name` and `e.stack`.
@@ -2370,7 +2391,10 @@ impl Compiler {
                     let name = tmp.clone();
                     let hbody = self.compile_chunk_with(body, move |s, cb| {
                         s.load_local(cb, &name);
-                        s.compile_bind(cb, &pattern, BindMode::Lexical)
+                        s.destructure_src = Some(".catch".into());
+                        let r = s.compile_bind(cb, &pattern, BindMode::Lexical);
+                        s.destructure_src = None;
+                        r
                     })?;
                     Some((Some(tmp), hbody))
                 }
@@ -3252,7 +3276,11 @@ impl Compiler {
                     }
                 }
                 pattern => {
-                    let synth = format!(".param{i}");
+                    let slot = match &p.default {
+                        Some(_) => DEFAULTED_PARAM_SLOT,
+                        None => PARAM_SLOT,
+                    };
+                    let synth = format!("{slot}{i}");
                     slots.push(ParamSlot {
                         name: synth.clone(),
                         rest: false,
@@ -5339,9 +5367,30 @@ fn destructure_source_text(e: &Expr) -> Option<String> {
             optional: false,
             ..
         } => format!("{}.{property}", destructure_source_text(object)?),
+        Expr::Index {
+            object,
+            index,
+            optional: false,
+            ..
+        } if matches!(**index, Expr::Number(_) | Expr::Ident(_)) => format!(
+            "{}[{}]",
+            destructure_source_text(object)?,
+            destructure_source_text(index)?
+        ),
+        Expr::Call {
+            func,
+            optional: false,
+            ..
+        } => format!("{}(...)", destructure_source_text(func)?),
+        Expr::Await(..) => "(intermediate value)".into(),
         _ => return None,
     })
 }
+
+/// The names of the slots a destructured parameter arrives in, without and with
+/// a default. The `.` keeps them out of reach of source text.
+const PARAM_SLOT: &str = ".param";
+const DEFAULTED_PARAM_SLOT: &str = ".dparam";
 
 /// Every name a binding pattern introduces, in source order — one for a plain
 /// identifier, and the leaves of an object or array pattern otherwise.

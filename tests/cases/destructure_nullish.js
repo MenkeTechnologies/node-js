@@ -1,0 +1,5 @@
+const t=(f)=>{try{f();console.log('ok')}catch(e){console.log(e.name+': '+e.message)}};
+(async({a})=>{})().catch(e=>console.log(e.message));
+t(()=>{const {a:{...r}}={}});t(()=>{const {a:{b}}={a:null}});t(()=>{const {a:{...r}}={a:null}});t(()=>{const [{}]=[]});t(()=>{const [{z}]=[]});t(()=>{const [{...z}]=[null]});t(()=>{let y;({a:{...y}}={})});
+t(()=>{const {}=null});t(()=>{const {...r}=undefined});t(()=>{const f=()=>null;const {...r}=f()});t(()=>{const f=()=>null;const {x}=f()});t(()=>{const f=()=>null;const {}=f()});t(()=>{const o={f(){}};const {q}=o.f()});t(()=>{for(const {} of [null]);});t(()=>{for(const {...r} of [undefined]);});t(()=>{let q;for({q} of [null]);});t(()=>{try{throw null}catch({...m}){}});t(()=>{try{throw undefined}catch({}){}});t(()=>(({}=null)=>{})());t(()=>(({...r}=null)=>{})(null));t(()=>{const a=[];const {z}=a[0]});t(()=>{const a={b:{}};const {z}=a.b.c;});t(()=>{const {length}=5;const {x}='s'});t(()=>{for(const [k,{v}] of [[1]]);});t(()=>{[1].map(({a:{b}})=>b)});t(()=>{[null].map(({b})=>b)});t(()=>{[undefined].map(([b])=>b)});
+(async()=>{const {x}=await null})().catch(e=>console.log(e.message));

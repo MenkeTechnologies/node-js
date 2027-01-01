@@ -1,0 +1,29 @@
+TypeError: Cannot read properties of undefined
+TypeError: Cannot read properties of null (reading 'b')
+TypeError: Cannot read properties of null
+TypeError: Cannot read properties of undefined
+TypeError: Cannot read properties of undefined (reading 'z')
+TypeError: Cannot read properties of null
+TypeError: Cannot read properties of undefined
+TypeError: Cannot destructure 'null' as it is null.
+TypeError: Cannot destructure 'undefined' as it is undefined.
+TypeError: Cannot destructure 'f(...)' as it is null.
+TypeError: Cannot destructure property 'x' of 'f(...)' as it is null.
+TypeError: Cannot destructure 'f(...)' as it is null.
+TypeError: Cannot destructure property 'q' of 'o.f(...)' as it is undefined.
+TypeError: Cannot destructure '.for' as it is null.
+TypeError: Cannot destructure '.for' as it is undefined.
+TypeError: Cannot read properties of null (reading 'q')
+TypeError: Cannot destructure '.catch' as it is null.
+TypeError: Cannot destructure '.catch' as it is undefined.
+TypeError: Cannot destructure '(intermediate value)(intermediate value)(intermediate value)' as it is null.
+TypeError: Cannot destructure '(intermediate value)(intermediate value)(intermediate value)' as it is null.
+TypeError: Cannot destructure property 'z' of 'a[0]' as it is undefined.
+TypeError: Cannot destructure property 'z' of 'a.b.c' as it is undefined.
+ok
+TypeError: Cannot read properties of undefined (reading 'v')
+TypeError: Cannot read properties of undefined (reading 'b')
+TypeError: Cannot destructure property 'b' of 'object null' as it is null.
+TypeError: undefined is not iterable (cannot read property Symbol(Symbol.iterator))
+Cannot destructure property 'a' of 'undefined' as it is undefined.
+Cannot destructure property 'x' of '(intermediate value)' as it is null.
