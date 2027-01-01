@@ -1,0 +1,151 @@
+1 2 Am Bm B {}
+Q { '#str': 5 } 5 1
+1
+Cannot read private member #z from an object whose class did not declare it
+1 M2(1) [Map] { 'a' => 1, y: 1 } [ 'y' ]
+4
+4
+4
+{ '#a': 1 }
+[ '#b' ] {"#b":2} true true
+#b
+rf
+1
+TypeError: Cannot read private member #f from an object whose class did not declare it
+TypeError: Cannot read private member #f from an object whose class did not declare it
+TypeError: Cannot read properties of null (reading '#f')
+TypeError: Cannot read private member #f from an object whose class did not declare it
+wf
+undefined
+TypeError: Cannot write private member #f to an object whose class did not declare it
+TypeError: Cannot write private member #f to an object whose class did not declare it
+TypeError: Cannot set properties of null (setting '#f')
+TypeError: Cannot write private member #f to an object whose class did not declare it
+rm
+[Function: #m]
+TypeError: Receiver must be an instance of class A9
+TypeError: Receiver must be an instance of class A9
+TypeError: Cannot read properties of null (reading 'A9')
+TypeError: Receiver must be an instance of class A9
+cm
+undefined
+TypeError: Receiver must be an instance of class A9
+TypeError: Receiver must be an instance of class A9
+TypeError: Cannot read properties of null (reading 'A9')
+TypeError: Receiver must be an instance of class A9
+wm
+TypeError: Private method '#m' is not writable
+TypeError: Receiver must be an instance of class A9
+TypeError: Receiver must be an instance of class A9
+TypeError: Cannot read properties of null (reading 'A9')
+TypeError: Receiver must be an instance of class A9
+rg
+1
+TypeError: Receiver must be an instance of class A9
+TypeError: Receiver must be an instance of class A9
+TypeError: Cannot read properties of null (reading 'A9')
+TypeError: Receiver must be an instance of class A9
+wg
+TypeError: '#g' was defined without a setter
+TypeError: Receiver must be an instance of class A9
+TypeError: Receiver must be an instance of class A9
+TypeError: Cannot read properties of null (reading 'A9')
+TypeError: Receiver must be an instance of class A9
+rs
+TypeError: '#s' was defined without a getter
+TypeError: Receiver must be an instance of class A9
+TypeError: Receiver must be an instance of class A9
+TypeError: Cannot read properties of null (reading 'A9')
+TypeError: Receiver must be an instance of class A9
+ws
+undefined
+TypeError: Receiver must be an instance of class A9
+TypeError: Receiver must be an instance of class A9
+TypeError: Cannot read properties of null (reading 'A9')
+TypeError: Receiver must be an instance of class A9
+rsf
+TypeError: Cannot read private member #sf from an object whose class did not declare it
+TypeError: Cannot read private member #sf from an object whose class did not declare it
+1
+TypeError: Cannot read properties of null (reading '#sf')
+TypeError: Cannot read private member #sf from an object whose class did not declare it
+wsf
+TypeError: Cannot write private member #sf to an object whose class did not declare it
+TypeError: Cannot write private member #sf to an object whose class did not declare it
+undefined
+TypeError: Cannot set properties of null (setting '#sf')
+TypeError: Cannot write private member #sf to an object whose class did not declare it
+rsm
+TypeError: Receiver must be class A9
+TypeError: Receiver must be class A9
+undefined
+TypeError: Receiver must be class A9
+TypeError: Receiver must be class A9
+wsm
+TypeError: Receiver must be class A9
+TypeError: Receiver must be class A9
+TypeError: Private method '#sm' is not writable
+TypeError: Receiver must be class A9
+TypeError: Receiver must be class A9
+rsg
+TypeError: Receiver must be class A9
+TypeError: Receiver must be class A9
+1
+TypeError: Receiver must be class A9
+TypeError: Receiver must be class A9
+wsg
+TypeError: Receiver must be class A9
+TypeError: Receiver must be class A9
+TypeError: '#sg' was defined without a setter
+TypeError: Receiver must be class A9
+TypeError: Receiver must be class A9
+rss
+TypeError: Receiver must be class A9
+TypeError: Receiver must be class A9
+TypeError: '#ss' was defined without a getter
+TypeError: Receiver must be class A9
+TypeError: Receiver must be class A9
+wss
+TypeError: Receiver must be class A9
+TypeError: Receiver must be class A9
+undefined
+TypeError: Receiver must be class A9
+TypeError: Receiver must be class A9
+inn
+true
+false
+false
+TypeError: Cannot use 'in' operator to search for 'A9' in null
+TypeError: Cannot use 'in' operator to search for 'A9' in 5
+cf
+TypeError: o[#f] is not a function
+TypeError: Cannot read private member #f from an object whose class did not declare it
+TypeError: Cannot read private member #f from an object whose class did not declare it
+TypeError: Cannot read properties of null (reading '#f')
+TypeError: Cannot read private member #f from an object whose class did not declare it
+cu
+TypeError: Cannot read properties of undefined (reading '#f')
+TypeError: Cannot read properties of undefined (reading '#f')
+TypeError: Cannot read properties of undefined (reading '#f')
+TypeError: Cannot read properties of null (reading 'x')
+TypeError: Cannot read properties of undefined (reading '#f')
+inc
+3
+TypeError: Cannot read private member #f from an object whose class did not declare it
+TypeError: Cannot read private member #f from an object whose class did not declare it
+TypeError: Cannot read properties of null (reading '#f')
+TypeError: Cannot read private member #f from an object whose class did not declare it
+TypeError: Receiver must be an instance of class anonymous
+SyntaxError: Private fields can not be deleted
+SyntaxError: Private field '#zz' must be declared in an enclosing class
+SyntaxError: Private field '#a' must be declared in an enclosing class
+SyntaxError: Classes may not have a field named 'constructor'
+SyntaxError: Unexpected private field
+SyntaxError: Private field '#a' must be declared in an enclosing class
+SyntaxError: Unexpected identifier '#a'
+SyntaxError: Private field '#a' must be declared in an enclosing class
+SyntaxError: Unexpected identifier '#a'
+3
+8
+SyntaxError: Private field '#nope' must be declared in an enclosing class
+4

@@ -3,7 +3,9 @@
 //! from the host. Handlers pop their arguments off the VM operand stack and
 //! return the result value, which the VM pushes back.
 
-use crate::host::{self, ops, with_host, FuncVal, JsObj, ObjKind};
+use crate::host::{
+    self, ops, with_host, FieldKey, FuncVal, JsObj, ObjKind, PrivateId, PrivateName,
+};
 use crate::ieee754;
 use fusevm::{NumOp, Value, VM};
 use indexmap::IndexMap;
@@ -11,6 +13,10 @@ use indexmap::IndexMap;
 /// Register every node-js builtin id on a VM.
 pub fn install(vm: &mut VM) {
     vm.register_builtin(ops::GETLOCAL, b_getlocal);
+    vm.register_builtin(ops::PRIVATE_NAME, b_private_name);
+    vm.register_builtin(ops::PRIVATE_GET, b_private_get);
+    vm.register_builtin(ops::PRIVATE_SET, b_private_set);
+    vm.register_builtin(ops::PRIVATE_IN, b_private_in);
     vm.register_builtin(ops::SETLOCAL, b_setlocal);
     vm.register_builtin(ops::SETLOCAL_STRICT, b_setlocal_strict);
     vm.register_builtin(ops::DECLARE, b_declare);
@@ -422,10 +428,71 @@ fn b_def_member(vm: &mut VM, _: u8) -> Value {
         Value::Int(n) => n,
         _ => 0,
     };
-    let name = sval(&vm.pop());
+    let key = member_key(&vm.pop());
     let class_val = vm.pop();
-    host::define_member(&class_val, &name, kind, is_static, func);
+    match key {
+        FieldKey::Public(name) => {
+            host::define_member(&class_val, &name, kind, is_static, func);
+        }
+        FieldKey::Private(id) => {
+            host::define_private_member(&class_val, id, kind, is_static, func);
+        }
+    }
     class_val
+}
+
+/// The name a class element is defined under: a property key is always a
+/// string here, a private name the integer `PRIVATE_NAME` declared.
+fn member_key(v: &Value) -> FieldKey {
+    match v {
+        Value::Int(id) => FieldKey::Private(*id as PrivateId),
+        _ => FieldKey::Public(sval(v)),
+    }
+}
+
+/// `PRIVATE_NAME` — declare a private name of the class being evaluated.
+fn b_private_name(vm: &mut VM, _: u8) -> Value {
+    let brand = vm.pop().to_int();
+    let class = sval(&vm.pop());
+    let text = sval(&vm.pop());
+    let name = PrivateName { text, class, brand };
+    Value::Int(with_host(|h| h.declare_private_name(name)) as i64)
+}
+
+/// `PRIVATE_GET` — `recv.#x`.
+fn b_private_get(vm: &mut VM, _: u8) -> Value {
+    note_site(vm);
+    let id = vm.pop().to_int() as PrivateId;
+    let recv = vm.pop();
+    let r = host::private_get(&recv, id);
+    finish(vm, r)
+}
+
+/// `PRIVATE_SET` — `recv.#x = value`.
+fn b_private_set(vm: &mut VM, _: u8) -> Value {
+    note_site(vm);
+    let val = vm.pop();
+    let id = vm.pop().to_int() as PrivateId;
+    let recv = vm.pop();
+    let r = host::private_set(&recv, id, val.clone()).map(|()| val);
+    finish(vm, r)
+}
+
+/// `PRIVATE_IN` — `#x in obj` (13.10.1).
+fn b_private_in(vm: &mut VM, _: u8) -> Value {
+    let obj = vm.pop();
+    let id = vm.pop().to_int() as PrivateId;
+    if with_host(|h| host::is_primitive(h, &obj)) {
+        let msg = with_host(|h| {
+            format!(
+                "Cannot use 'in' operator to search for '{}' in {}",
+                h.private_in_text(id),
+                h.str_of(&obj)
+            )
+        });
+        return abort(vm, host::type_error(&msg));
+    }
+    Value::Bool(with_host(|h| h.has_private(&obj, id)))
 }
 
 fn b_def_field(vm: &mut VM, _: u8) -> Value {
@@ -434,9 +501,9 @@ fn b_def_field(vm: &mut VM, _: u8) -> Value {
     // decided by the compiler, not re-derived from the produced value.
     let name_anon = matches!(vm.pop(), Value::Bool(true));
     let thunk = vm.pop();
-    let name = sval(&vm.pop());
+    let key = member_key(&vm.pop());
     let class_val = vm.pop();
-    host::define_field(&class_val, &name, thunk, name_anon);
+    host::define_field(&class_val, key, thunk, name_anon);
     class_val
 }
 
@@ -465,10 +532,8 @@ fn super_call_with(vm: &mut VM, args: Vec<Value>) -> Value {
         None => return abort(vm, host::type_error("'super' keyword unexpected here")),
     };
     // The class whose constructor is running = the running method's home class.
-    let (parent, fields) = with_host(|h| h.super_context());
-    let (parent, fields) = match parent {
-        Some(p) => (p, fields),
-        None => return abort(vm, host::type_error("'super' keyword unexpected here")),
+    let Some(parent) = with_host(|h| h.super_constructor()) else {
+        return abort(vm, host::type_error("'super' keyword unexpected here"));
     };
     let nt = with_host(|h| h.current_new_target()).unwrap_or_else(|| this.clone());
     let home = with_host(|h| h.super_home().0).unwrap_or(Value::Undef);
@@ -490,11 +555,8 @@ fn super_call_with(vm: &mut VM, args: Vec<Value>) -> Value {
         );
     }
     // Run this (derived) class's own instance-field initializers after super.
-    if let Some(proto) = with_host(|h| h.current_home_proto()) {
-        host::install_private_methods(&proto, &this);
-    }
-    for (name, thunk, name_anon) in fields {
-        if let Err(e) = host::init_one_field(&this, &name, &thunk, name_anon) {
+    if let Some(JsObj::Class(cv)) = with_host(|h| h.get(&home).cloned()) {
+        if let Err(e) = host::init_fields(&cv, &this) {
             return abort(vm, e);
         }
     }
@@ -864,11 +926,10 @@ fn b_obj_rest(vm: &mut VM, _: u8) -> Value {
     })
     .into_iter()
     .filter(|k| {
-        // An internal slot (`@@native`, `@@bytes`, …) or a private class field
-        // is not a property; a SYMBOL key shares the `@@` prefix but is one, so
-        // the two cases cannot be told apart by the prefix alone.
-        !excl.contains(k)
-            && (host::is_symbol_key(k) || !(k.starts_with("@@") || k.starts_with('#')))
+        // An internal slot (`@@native`, `@@bytes`, …) is not a property; a
+        // SYMBOL key shares the `@@` prefix but is one, so the two cases cannot
+        // be told apart by the prefix alone.
+        !excl.contains(k) && (host::is_symbol_key(k) || !k.starts_with("@@"))
     })
     .collect();
     // Each value is read through `[[Get]]`, OUTSIDE the host borrow: a getter is
@@ -1683,29 +1744,7 @@ const ENUMERABLE_GLOBALS: &[&str] = &[
 ];
 
 pub fn get_property(recv: &Value, name: &str) -> Result<Value, String> {
-    // A `#`-prefixed key is a PRIVATE name. `[[PrivateGet]]` (7.3.31) throws
-    // when the receiver carries no such private element — it does NOT read back
-    // as `undefined`, which is what `C.prototype.method.call({})` used to do.
-    if name.starts_with('#') && !with_host(|h| h.is_nullish(recv) || h.has_private(recv, name)) {
-        return Err(private_brand_message(name, false));
-    }
     get_property_recv(recv, name, recv)
-}
-
-/// The `TypeError` a failed private brand check raises. Node words it two ways:
-/// a private METHOD or accessor names the class the receiver should have been an
-/// instance of, while a private FIELD names the member.
-pub fn private_brand_message(name: &str, writing: bool) -> String {
-    if with_host(|h| h.is_private_method(name)) {
-        if let Some(class) = with_host(|h| h.current_home_class_name()) {
-            return host::type_error(&format!("Receiver must be an instance of class {class}"));
-        }
-    }
-    let verb = if writing { "write" } else { "read" };
-    let prep = if writing { "to" } else { "from" };
-    host::type_error(&format!(
-        "Cannot {verb} private member {name} {prep} an object whose class did not declare it"
-    ))
 }
 
 /// `[[Get]](name, receiver)` — 10.1.8. `receiver` is the object the read STARTED
@@ -2315,7 +2354,7 @@ pub fn get_property_recv(recv: &Value, name: &str, receiver: &Value) -> Result<V
     //
     // A plain object's arm already consults the chain, and an array with no
     // explicit prototype has no links to walk, so this changes neither.
-    if !name.starts_with('#') && !name.starts_with("@@") && !has_own_for_shadow(recv, name) {
+    if !name.starts_with("@@") && !has_own_for_shadow(recv, name) {
         if matches!(out, Value::Undef) {
             if let Some(v) = with_host(|h| host::lookup_chain(h, recv, name)) {
                 return Ok(v);
@@ -2329,7 +2368,7 @@ pub fn get_property_recv(recv: &Value, name: &str, receiver: &Value) -> Result<V
             return Ok(v);
         }
     }
-    if matches!(out, Value::Undef) && !name.starts_with('#') {
+    if matches!(out, Value::Undef) {
         if let Some(owner) = inherited_method_owner(recv, name) {
             // An INHERITED accessor runs, it does not hand back a thunk, and
             // its brand check is about the receiver's internal slot rather than
@@ -2413,6 +2452,7 @@ fn default_ctor_name(h: &host::JsHost, recv: &Value) -> Option<&'static str> {
             })
         }
         Some(JsObj::Class(_)) | Some(JsObj::BoundFunc { .. }) => Some("Function"),
+        Some(JsObj::Builtin(_)) if h.type_of(recv) == "function" => Some("Function"),
         _ => match recv {
             Value::Float(_) | Value::Int(_) => Some("Number"),
             Value::Bool(_) => Some("Boolean"),
@@ -5411,6 +5451,27 @@ fn write_refused(recv: &Value, name: &str) -> String {
     ))
 }
 
+/// How V8 names `recv` when `name` is one of the getter-only accessors its
+/// native prototype defines (`Map.prototype.size`), whose values this host
+/// keeps on the instance. A view prints as `[object Object]`.
+fn native_getter_owner(recv: &Value, name: &str) -> Option<&'static str> {
+    match (crate::stdlib::native_tag(recv).as_deref(), name) {
+        (Some("TypedArray" | "Buffer"), "buffer" | "length" | "byteLength" | "byteOffset") => {
+            return Some("[object Object]")
+        }
+        (Some("DataView"), "buffer" | "byteLength" | "byteOffset") => return Some("#<DataView>"),
+        (Some("ArrayBuffer"), "byteLength" | "maxByteLength" | "resizable" | "detached") => {
+            return Some("#<ArrayBuffer>")
+        }
+        _ => {}
+    }
+    peek(recv, |o| match o {
+        JsObj::Map { weak: false, .. } if name == "size" => Some("#<Map>"),
+        JsObj::Set { weak: false, .. } if name == "size" => Some("#<Set>"),
+        _ => None,
+    })
+}
+
 fn set_property(recv: &Value, name: &str, val: Value) -> Result<(), String> {
     // 6.2.5.6 `PutValue` begins with `RequireObjectCoercible`: writing any
     // property of `undefined` or `null` throws, naming the key. Every such
@@ -5435,12 +5496,6 @@ fn set_property(recv: &Value, name: &str, val: Value) -> Result<(), String> {
             with_host(|h| h.type_of(recv)),
             with_host(|h| h.str_of(recv))
         )));
-    }
-    // `[[PrivateSet]]` (7.3.32) refuses a receiver that carries no such private
-    // element. The class's own field initializers install theirs directly
-    // (`host::init_one_field`), so a declaration never reaches this check.
-    if name.starts_with('#') && !with_host(|h| h.has_private(recv, name)) {
-        return Err(private_brand_message(name, true));
     }
     // `[[Set]]` on a Proxy: the handler's `set` trap, or a forward to the target.
     if with_host(|h| h.kind_of(recv)) == Some(ObjKind::Proxy) {
@@ -5577,7 +5632,16 @@ fn set_property(recv: &Value, name: &str, val: Value) -> Result<(), String> {
         let _ = getter;
         if with_host(|h| h.current_strict()) {
             return Err(host::type_error(&format!(
-                "Cannot set property {name} of #<Object> which has only a getter"
+                "Cannot set property {name} of {} which has only a getter",
+                no_side_effects_string(recv)
+            )));
+        }
+        return Ok(());
+    }
+    if let Some(owner) = native_getter_owner(recv, name) {
+        if with_host(|h| h.current_strict()) {
+            return Err(host::type_error(&format!(
+                "Cannot set property {name} of {owner} which has only a getter"
             )));
         }
         return Ok(());
@@ -6158,7 +6222,7 @@ fn b_mkfunc(vm: &mut VM, _: u8) -> Value {
         // `super.m()` inside an arrow reported the method missing — in a class
         // method as well as an object literal.
         let (home_class, home_static, home_object) = if is_arrow {
-            h.current_home()
+            h.super_home()
         } else {
             (None, false, None)
         };
@@ -7893,7 +7957,7 @@ pub fn eval_source(arg: Option<&Value>, direct: bool) -> Result<Value, String> {
     // A direct eval inside a method (or an arrow in one) may use `super`.
     let allow_super = direct
         && with_host(|h| {
-            let (class, _, home) = h.current_home();
+            let (class, _, home) = h.super_home();
             class.is_some() || home.is_some()
         });
     let chunk = crate::load_merged(crate::compile_completion_in(
@@ -7901,6 +7965,11 @@ pub fn eval_source(arg: Option<&Value>, direct: bool) -> Result<Value, String> {
         caller_strict,
         allow_super,
         direct && with_host(|h| h.in_with_scope()),
+        if direct {
+            with_host(|h| h.private_names_in_scope())
+        } else {
+            Vec::new()
+        },
     )?);
     if !direct {
         return host::run_chunk_in_eval_scope(chunk);
@@ -10776,10 +10845,10 @@ fn circular_json_message(path: &JsonPath, start: usize, closing: &str) -> String
 }
 
 /// Whether a raw property key of a host object is one `json_str` serializes. The
-/// internal slots (`@@`-prefixed symbol keys, `#`-prefixed private fields) are
+/// internal slots (`@@`-prefixed symbol keys) are
 /// invisible to JSON, so the replacer must not be invoked for them either.
 fn json_visible_key(k: &str) -> bool {
-    !k.starts_with("@@") && !k.starts_with('#')
+    !k.starts_with("@@")
 }
 
 /// Recurse into the elements/properties of an already-converted value, running
@@ -10910,7 +10979,7 @@ fn json_has_bigint(h: &host::JsHost, v: &Value) -> bool {
         Some(JsObj::Array(items)) => items.iter().any(|x| json_has_bigint(h, x)),
         Some(JsObj::Object(props)) => props
             .iter()
-            .filter(|(k, _)| !k.starts_with("@@") && !k.starts_with('#'))
+            .filter(|(k, _)| !k.starts_with("@@"))
             .any(|(_, val)| json_has_bigint(h, val)),
         _ => false,
     }
@@ -11980,10 +12049,10 @@ fn overrides_object_method(recv: &Value, name: &str) -> bool {
 
 /// Dispatch `recv.name(args)` for the built-in prototype methods.
 pub fn call_type_method(recv: &Value, name: &str, args: Vec<Value>) -> Result<Value, String> {
-    // An OWN property of an array shadows every inherited method (10.1.8.1
-    // OrdinaryGet), so `a.join = f; a.join()` calls `f` — and a non-callable
-    // own value is not a function, whatever the prototype has.
-    if with_host(|h| h.kind_of(recv)) == Some(ObjKind::Array) && !name.starts_with("@@") {
+    // An OWN property shadows every inherited method (10.1.8.1 OrdinaryGet), so
+    // `a.join = f; a.join()` calls `f`, as does `map.get = f; map.get()` — and a
+    // non-callable own value is not a function, whatever the prototype has.
+    if !name.starts_with("@@") {
         if let Some(f) = with_host(|h| h.fn_prop(recv, name)) {
             if with_host(|h| host::is_callable(h, &f)) {
                 return host::invoke(&f, args, Some(recv.clone()));
@@ -17051,7 +17120,7 @@ fn has_property_ordinary(obj: &Value, key: &str) -> bool {
     // A member patched onto the receiver's intrinsic prototype. The READ
     // resolves it, so without this `Array.prototype.at = f` made `[].at` a
     // function while `'at' in []` stayed false.
-    if !key.starts_with('#') && inherited_builtin_static(obj, key).is_some() {
+    if inherited_builtin_static(obj, key).is_some() {
         return true;
     }
     if with_host(|h| match h.get(obj) {

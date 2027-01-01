@@ -13,7 +13,7 @@
 //! constants; JS-level strings are always heap objects built by `MKSTR`.
 
 use crate::ast::*;
-use crate::host::{binop as bop, member, ops, unop, unwind, FuncDef, ParamSlot, TryDef};
+use crate::host::{binop as bop, brand, member, ops, unop, unwind, FuncDef, ParamSlot, TryDef};
 use fusevm::{Chunk, ChunkBuilder, Op, Value};
 
 /// A compiled program: the top-level chunk plus the function template table and
@@ -798,8 +798,14 @@ fn callee_text(e: &Expr) -> Option<String> {
             optional,
             ..
         } => {
-            let dot = if *optional { "?." } else { "." };
-            format!("{}{dot}{property}", callee_text(object)?)
+            let object = callee_text(object)?;
+            match (*optional, is_private(property)) {
+                (false, false) => format!("{object}.{property}"),
+                (true, false) => format!("{object}?.{property}"),
+                // V8 prints a private name as the key it is.
+                (false, true) => format!("{object}[{property}]"),
+                (true, true) => format!("{object}?.[{property}]"),
+            }
         }
         Expr::Index {
             object,
@@ -1499,9 +1505,9 @@ impl Compiler {
                 object, property, ..
             } => {
                 self.compile_expr(b, object)?; // [value, recv]
-                self.name_const(b, property); // [value, recv, name]
+                let (_, set) = self.emit_property_name(b, property); // [value, recv, name]
                 b.emit(Op::Rot, 0); // [recv, name, value]
-                b.emit(Op::CallBuiltin(ops::SETATTR, 3), 0);
+                b.emit(Op::CallBuiltin(set, 3), 0);
                 b.emit(Op::Pop, 0);
             }
             Expr::Index { object, index, .. } => {
@@ -2653,18 +2659,72 @@ impl Compiler {
         r
     }
 
-    /// `#name` when this member's key is a literal private name, else `None`. A
-    /// private name is never computed, so a computed key is never one.
-    fn private_key(m: &ClassMember) -> Option<String> {
+    /// `#name` when this member is declared under a private name.
+    fn private_key(m: &ClassMember) -> Option<&str> {
         match &m.key {
-            Expr::Str(s) if !m.computed && s.starts_with('#') => Some(s.clone()),
-            Expr::Ident(s) if !m.computed && s.starts_with('#') => Some(s.clone()),
+            Expr::Ident(s) if !m.computed && is_private(s) => Some(s),
             _ => None,
+        }
+    }
+
+    /// Push the key of `.property` and name the ops that read and write through
+    /// it: a name constant, or the private name the enclosing class bound under
+    /// its own `#` spelling (see [`Self::declare_private_names`]).
+    fn emit_property_name(&mut self, b: &mut ChunkBuilder, property: &str) -> (u16, u16) {
+        if is_private(property) {
+            self.load_local(b, property);
+            (ops::PRIVATE_GET, ops::PRIVATE_SET)
+        } else {
+            self.name_const(b, property);
+            (ops::GETATTR, ops::SETATTR)
+        }
+    }
+
+    /// Bind each private name the class body declares in the scope just pushed.
+    /// Resolving `#x` is then an ordinary scope lookup, which is what the
+    /// PrivateEnvironment chain of 9.2 amounts to: an inner class shadows an
+    /// outer one's name, closures keep the name of their own evaluation, and a
+    /// direct `eval` sees it.
+    fn declare_private_names(&mut self, b: &mut ChunkBuilder, node: &ClassNode) {
+        let mut declared: Vec<&str> = Vec::new();
+        for m in &node.members {
+            let Some(name) = Self::private_key(m) else {
+                continue;
+            };
+            // A getter and a setter declare one name between them.
+            if declared.contains(&name) {
+                continue;
+            }
+            declared.push(name);
+            let brand = match (&m.kind, m.is_static) {
+                (MemberKind::Field, _) => brand::FIELD,
+                (_, false) => brand::METHOD,
+                (_, true) => brand::STATIC_METHOD,
+            };
+            self.name_const(b, name);
+            self.name_const(b, node.name.as_deref().unwrap_or_default());
+            b.emit(Op::LoadInt(brand), 0);
+            b.emit(Op::CallBuiltin(ops::PRIVATE_NAME, 3), 0);
+            self.declare_as(b, &Expr::Ident(name.to_string()), BindMode::Const);
         }
     }
 
     fn compile_class_body(&mut self, b: &mut ChunkBuilder, node: &ClassNode) -> Result<(), String> {
         let cname = node.name.clone().unwrap_or_default();
+        // 15.7.14 steps 8-17: the class body runs inside its OWN environment,
+        // holding its private names and one immutable binding for the class
+        // name, initialized to the class itself at step 17 — before the
+        // static-field initializers of step 32. So `class C { static x = C.m();
+        // static m(){return 5} }` is 5, and a class EXPRESSION's name
+        // (`const K = class Inner { static s = Inner.name }`) is reachable from
+        // inside the body even though it is never a binding outside it. The
+        // constructor is created inside it too, so it closes over both.
+        let body_scope =
+            node.name.is_some() || node.members.iter().any(|m| Self::private_key(m).is_some());
+        if body_scope {
+            self.emit_push_scope(b);
+            self.declare_private_names(b, node);
+        }
         // Push name, parent (or undefined), constructor (or undefined).
         self.name_const(b, &cname);
         match &node.parent {
@@ -2696,20 +2756,7 @@ impl Compiler {
         b.emit(Op::LoadInt(record as i64), 0);
         b.emit(Op::CallBuiltin(ops::MKCLASS, 4), 0); // -> [class]
 
-        // 15.7.14 steps 8-17: the class body runs inside its OWN environment,
-        // holding one immutable binding for the class name, initialized to the
-        // class itself at step 17 — before the static-field initializers of step
-        // 32. So `class C { static x = C.m(); static m(){return 5} }` is 5, and a
-        // class EXPRESSION's name (`const K = class Inner { static s = Inner.name }`)
-        // is reachable from inside the body even though it is never a binding
-        // outside it. node-js had no such scope: both threw `ReferenceError: C is
-        // not defined`, because the only binding was the outer one the class
-        // DECLARATION installs afterwards. An instance method's body already
-        // worked, but only by accident — it runs late enough for the outer
-        // binding to exist, which a class expression never gets.
-        let body_scope = node.name.is_some();
         if let Some(name) = &node.name {
-            self.emit_push_scope(b);
             b.emit(Op::Dup, 0); // [class, class]
             self.declare_as(b, &Expr::Ident(name.clone()), BindMode::Const); // [class]
         }
@@ -2755,32 +2802,6 @@ impl Compiler {
             }
             match m.kind {
                 MemberKind::Constructor => {}
-                // A PRIVATE static field declares a private element, so it
-                // cannot be an ordinary write: `C.#s = 5` through `SETATTR`
-                // trips the brand check that exists to reject exactly that write
-                // on an object that has not declared `#s`. `DEF_MEMBER` installs
-                // it directly, which is what a declaration is.
-                MemberKind::Field if m.is_static && Self::private_key(m).is_some() => {
-                    let key = Self::private_key(m).expect("guarded above");
-                    // The initializer runs with `this` the class, so it is
-                    // evaluated by a hidden static method (as a static block
-                    // is) and its value taken from the call.
-                    let slot = self.emit_static_initializer(b, m.field_init.as_ref());
-                    b.emit(Op::Dup, 0);
-                    self.name_const(b, &slot);
-                    b.emit(Op::CallBuiltin(ops::CALL_METHOD, 2), 0); // [class, val]
-                    if let Some(e) = m.field_init.as_ref().filter(|e| Self::is_anon_fn_def(e)) {
-                        self.infer_name(b, e, &key);
-                    }
-                    self.name_const(b, &key); // [class, val, name]
-                    b.emit(Op::Swap, 0); // [class, name, val]
-                    b.emit(Op::LoadInt(member::STATIC_FIELD), 0);
-                    b.emit(Op::Swap, 0); // [class, name, kind, val]
-                    b.emit(Op::LoadTrue, 0); // is_static
-                    b.emit(Op::Swap, 0); // [class, name, kind, static, val]
-                    b.emit(Op::CallBuiltin(ops::DEF_MEMBER, 5), 0); // -> [class]
-                    self.emit_drop_slot(b, &slot);
-                }
                 MemberKind::Field if m.is_static => {
                     // A static field is evaluated once at class-definition time and
                     // defined (7.3.7 DefineField, not assigned) on the constructor,
@@ -2796,7 +2817,7 @@ impl Compiler {
                                                                      // field (`static s = function(){}` → `s`).
                     if let Some(e) = m.field_init.as_ref().filter(|e| Self::is_anon_fn_def(e)) {
                         match (&m.key, m.computed) {
-                            (Expr::Str(s), false) => self.infer_name(b, e, s),
+                            (Expr::Str(s) | Expr::Ident(s), false) => self.infer_name(b, e, s),
                             _ => {
                                 // [.., name, val] -> [.., name, fn] via NAMED_EVAL.
                                 b.emit(Op::Swap, 0); // [.., val, name]
@@ -2915,7 +2936,7 @@ impl Compiler {
                     // `get `/`set ` prefix — `class C { get gg(){} }` gives
                     // `get gg`, not `gg`.
                     let mname = match &m.key {
-                        Expr::Str(s) if !m.computed => match m.kind {
+                        Expr::Str(s) | Expr::Ident(s) if !m.computed => match m.kind {
                             MemberKind::Get => format!("get {s}"),
                             MemberKind::Set => format!("set {s}"),
                             _ => s.clone(),
@@ -3070,8 +3091,8 @@ impl Compiler {
         } else if let Expr::Str(s) = &m.key {
             self.name_const(b, s);
         } else {
+            // A private name: the identity `#x` is bound to.
             self.compile_expr(b, &m.key)?;
-            b.emit(Op::CallBuiltin(ops::PROPKEY, 1), 0);
         }
         Ok(())
     }
@@ -3395,9 +3416,9 @@ impl Compiler {
                     object, property, ..
                 } => {
                     self.compile_expr(b, object)?; // [recv]
-                    self.name_const(b, property); // [recv, name]
+                    let (_, set) = self.emit_property_name(b, property); // [recv, name]
                     self.compile_expr(b, value)?; // [recv, name, value]
-                    b.emit(Op::CallBuiltin(ops::SETATTR, 3), 0); // [value]
+                    b.emit(Op::CallBuiltin(set, 3), 0); // [value]
                 }
                 Expr::Index { object, index, .. } => {
                     self.compile_expr(b, object)?; // [recv]
@@ -3578,8 +3599,8 @@ impl Compiler {
             } if !matches!(**object, Expr::Super) => {
                 self.compile_expr(b, object)?; // [o]
                 b.emit(Op::Dup, 0); // [o, o]
-                self.name_const(b, property);
-                b.emit(Op::CallBuiltin(ops::GETATTR, 2), 0); // [o, f]
+                let (get, _) = self.emit_property_name(b, property);
+                b.emit(Op::CallBuiltin(get, 2), 0); // [o, f]
             }
             _ => {
                 b.emit(Op::LoadUndef, 0);
@@ -3912,8 +3933,7 @@ impl Compiler {
                 object, property, ..
             } => {
                 self.compile_expr(b, object)?; // [recv]
-                self.name_const(b, property); // [recv, name]
-                (ops::GETATTR, ops::SETATTR)
+                self.emit_property_name(b, property) // [recv, name]
             }
             Expr::Index { object, index, .. } => {
                 self.compile_expr(b, object)?; // [recv]
@@ -4134,6 +4154,10 @@ impl Compiler {
     /// own `?.` parks its short-circuit in the chain frame like any other link.
     fn compile_delete_target(&mut self, b: &mut ChunkBuilder, e: &Expr) -> Result<(), String> {
         match e {
+            // 13.5.1.1: an early error.
+            Expr::Member { property, .. } if is_private(property) => {
+                return Err("SyntaxError: Private fields can not be deleted".into());
+            }
             Expr::Member {
                 object,
                 property,
@@ -4252,15 +4276,14 @@ impl Compiler {
                 b.emit(Op::LogNot, 0);
             }
             BinOp::In => {
-                // `#field in obj` is the private-brand check: the left operand is a
-                // private NAME, not a variable read, so it lowers to the key string
-                // (private fields live as `#`-prefixed properties on the instance).
-                match l {
-                    Expr::Ident(n) if n.starts_with('#') => self.name_const(b, n),
-                    _ => self.compile_expr(b, l)?,
-                }
+                // `#x in obj` asks for the private name `#x` is bound to.
+                let op = match l {
+                    Expr::Ident(n) if is_private(n) => ops::PRIVATE_IN,
+                    _ => ops::CONTAINS,
+                };
+                self.compile_expr(b, l)?;
                 self.compile_expr(b, r)?;
-                b.emit(Op::CallBuiltin(ops::CONTAINS, 2), 0);
+                b.emit(Op::CallBuiltin(op, 2), 0);
             }
             BinOp::InstanceOf => {
                 self.compile_expr(b, l)?;
@@ -4364,8 +4387,8 @@ impl Compiler {
         self.compile_expr(b, object)?;
         if optional {
             let jshort = self.emit_optional_guard(b);
-            self.name_const(b, property);
-            b.emit(Op::CallBuiltin(ops::GETATTR, 2), 0);
+            let (get, _) = self.emit_property_name(b, property);
+            b.emit(Op::CallBuiltin(get, 2), 0);
             // Inside a chain the jump belongs to the chain's end, not to this
             // link's — otherwise the rest of the chain runs on the `undefined`
             // the short-circuit just produced.
@@ -4377,8 +4400,8 @@ impl Compiler {
                 }
             }
         } else {
-            self.name_const(b, property);
-            b.emit(Op::CallBuiltin(ops::GETATTR, 2), 0);
+            let (get, _) = self.emit_property_name(b, property);
+            b.emit(Op::CallBuiltin(get, 2), 0);
         }
         Ok(())
     }
@@ -4723,16 +4746,20 @@ impl Compiler {
             ..
         } = func
         {
-            self.compile_expr(b, object)?; // [recv]
-            let jobj = if *obj_optional {
-                Some(self.emit_optional_guard(b))
-            } else {
+            let jobj = if matches!(**object, Expr::Super) {
+                // `super.m?.()`: looked up past the home object, called on `this`.
+                b.emit(Op::CallBuiltin(ops::THIS, 0), 0); // [this]
+                self.compile_member(b, object, property, false)?; // [this, fn]
                 None
+            } else {
+                self.compile_expr(b, object)?; // [recv]
+                let jobj = obj_optional.then(|| self.emit_optional_guard(b));
+                b.emit(Op::Dup, 0); // [recv, recv]
+                let (get, _) = self.emit_property_name(b, property); // [recv, recv, name]
+                b.emit(Op::CallBuiltin(get, 2), 0); // [recv, fn]
+                jobj
             };
-            b.emit(Op::Dup, 0); // [recv, recv]
-            self.name_const(b, property); // [recv, recv, name]
-            b.emit(Op::CallBuiltin(ops::GETATTR, 2), 0); // [recv, fn]
-                                                         // Nullish callee: drop both the method and the receiver.
+            // Nullish callee: drop both the method and the receiver.
             b.emit(Op::Dup, 0);
             b.emit(Op::CallBuiltin(ops::NULLISH, 1), 0);
             let jlive = b.emit(Op::JumpIfFalse(0), 0);
@@ -4785,15 +4812,18 @@ impl Compiler {
             ..
         } = func
         {
-            self.compile_expr(b, object)?; // [recv]
-            let jobj = if *obj_optional {
-                Some(self.emit_optional_guard(b))
-            } else {
+            let jobj = if matches!(**object, Expr::Super) {
+                b.emit(Op::CallBuiltin(ops::THIS, 0), 0); // [this]
+                self.compile_index(b, object, index, false)?; // [this, fn]
                 None
+            } else {
+                self.compile_expr(b, object)?; // [recv]
+                let jobj = obj_optional.then(|| self.emit_optional_guard(b));
+                b.emit(Op::Dup, 0); // [recv, recv]
+                self.compile_expr(b, index)?; // [recv, recv, key]
+                b.emit(Op::CallBuiltin(ops::GETITEM, 2), 0); // [recv, fn]
+                jobj
             };
-            b.emit(Op::Dup, 0); // [recv, recv]
-            self.compile_expr(b, index)?; // [recv, recv, key]
-            b.emit(Op::CallBuiltin(ops::GETITEM, 2), 0); // [recv, fn]
             b.emit(Op::Dup, 0);
             b.emit(Op::CallBuiltin(ops::NULLISH, 1), 0);
             let jlive = b.emit(Op::JumpIfFalse(0), 0);
@@ -4948,11 +4978,28 @@ impl Compiler {
                 } else {
                     None
                 };
-                self.name_const(b, property);
-                if has_spread {
+                if is_private(property) {
+                    // `PrivateGet`, then a call with the receiver as `this`.
+                    b.emit(Op::Dup, 0); // [recv, recv]
+                    let (get, _) = self.emit_property_name(b, property);
+                    b.emit(Op::CallBuiltin(get, 2), 0); // [recv, fn]
+                    b.emit(Op::Swap, 0); // [fn, recv]
+                    if has_spread {
+                        self.compile_spread_args(b, args)?; // [fn, recv, argsArray]
+                        b.emit(Op::CallBuiltin(ops::APPLY_THIS, 3), 0);
+                    } else {
+                        for a in args {
+                            self.compile_off_spine(b, a)?;
+                        }
+                        let at = b.emit(Op::CallBuiltin(ops::CALL_THIS, argc(2 + args.len())?), 0);
+                        self.note_call_site(at, func);
+                    }
+                } else if has_spread {
+                    self.name_const(b, property);
                     self.compile_spread_args(b, args)?; // [recv, name, argsArray]
                     b.emit(Op::CallBuiltin(ops::APPLY_METHOD, 3), 0);
                 } else {
+                    self.name_const(b, property);
                     // Arguments are not on the chain's spine: a `?.` inside one
                     // is its own chain and must not jump past this call.
                     for a in args {

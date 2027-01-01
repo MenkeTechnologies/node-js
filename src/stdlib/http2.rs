@@ -270,7 +270,7 @@ fn object_pairs(obj: &Value) -> Vec<(String, String)> {
     with_host(|h| match h.get(obj) {
         Some(JsObj::Object(p)) => p
             .iter()
-            .filter(|(k, _)| !k.starts_with("@@") && !k.starts_with('#'))
+            .filter(|(k, _)| !k.starts_with("@@"))
             .map(|(k, v)| (k.clone(), h.str_of(v)))
             .collect(),
         _ => Vec::new(),

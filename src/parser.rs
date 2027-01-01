@@ -112,6 +112,9 @@ struct Parser {
     /// error (`SyntaxError`) rather than a runtime `TypeError` if the read ever
     /// happens — a typo in a dead branch used to ship silently.
     class_scopes: Vec<PrivateScope>,
+    /// The private names in scope around the whole text: those of the classes
+    /// enclosing a direct `eval`.
+    outer_private: Vec<String>,
     /// Whether token offsets point into the script text, so a function's
     /// [`Span`] can be recorded. Off for a re-parsed template field.
     spans: bool,
@@ -151,14 +154,21 @@ struct Parser {
 /// Parse a complete JS program into a statement list. Inline `rust { ... }` FFI
 /// blocks are desugared to `__rust_compile(...)` calls before lexing.
 pub fn parse(src: &str) -> Result<Vec<Stmt>, String> {
-    parse_source(src, false, false, false)
+    parse_source(src, false, false, false, Vec::new())
 }
 
 /// Parse the source text of an `eval` / `vm` script. Identical to [`parse`]
 /// except that `super` is accepted at the top level when `allow_super` says the
 /// code runs inside a method (a direct `eval` there may use it).
-pub fn parse_eval(src: &str, allow_super: bool, caller_strict: bool) -> Result<Vec<Stmt>, String> {
-    parse_source(src, allow_super, true, caller_strict)
+///
+/// `private_names` are the ones in scope where a direct `eval` runs.
+pub fn parse_eval(
+    src: &str,
+    allow_super: bool,
+    caller_strict: bool,
+    private_names: Vec<String>,
+) -> Result<Vec<Stmt>, String> {
+    parse_source(src, allow_super, true, caller_strict, private_names)
 }
 
 fn parse_source(
@@ -166,6 +176,7 @@ fn parse_source(
     allow_super: bool,
     in_eval: bool,
     caller_strict: bool,
+    private_names: Vec<String>,
 ) -> Result<Vec<Stmt>, String> {
     note_error_span(0, 0);
     let desugared = crate::rust_ffi::desugar(src);
@@ -179,6 +190,7 @@ fn parse_source(
         in_generator: false,
         in_async: false,
         no_in: false,
+        outer_private: private_names,
         class_scopes: Vec::new(),
         labels: Vec::new(),
         strict: false,
@@ -250,6 +262,7 @@ pub fn parse_module(src: &str) -> Result<Vec<Stmt>, String> {
         in_generator: false,
         in_async: true,
         no_in: false,
+        outer_private: Vec::new(),
         class_scopes: Vec::new(),
         labels: Vec::new(),
         strict: true,
@@ -1124,13 +1137,14 @@ impl Parser {
     /// and then throw a `TypeError` only if the read ever ran, so a typo in a
     /// dead branch shipped silently.
     fn check_private_in_scope(&mut self, property: &str) -> Result<(), String> {
-        if !property.starts_with('#') {
+        if !is_private(property) {
             return Ok(());
         }
         match self.class_scopes.last_mut() {
             // Recorded, not resolved: the declaration may still be ahead of the
             // use in the same body, so the check runs when the body closes.
             Some(scope) => scope.used.push(property.to_string()),
+            None if self.outer_private.iter().any(|n| n == property) => {}
             None => return Err(private_not_declared(property)),
         }
         Ok(())
@@ -1149,6 +1163,7 @@ impl Parser {
             // unresolved use is handed outwards rather than rejected here.
             match self.class_scopes.last_mut() {
                 Some(outer) => outer.used.push(name.clone()),
+                None if self.outer_private.contains(name) => {}
                 None => return Err(private_not_declared(name)),
             }
         }
@@ -1171,8 +1186,11 @@ impl Parser {
         };
         let parent = if self.eat_kw("extends") {
             // The superclass is a left-hand-side expression (`extends Base`,
-            // `extends foo.Bar`).
-            Some(Box::new(self.parse_call_member()?))
+            // `extends foo.Bar`). Private names in it are the ENCLOSING class's.
+            let own = self.class_scopes.pop();
+            let parent = self.parse_call_member();
+            self.class_scopes.extend(own);
+            Some(Box::new(parent?))
         } else {
             None
         };
@@ -1199,8 +1217,8 @@ impl Parser {
             {
                 return Err("SyntaxError: A class may only have one constructor".to_string());
             }
-            if let Expr::Str(k) = &member.key {
-                if k.starts_with('#') {
+            if let Expr::Ident(k) = &member.key {
+                if !member.computed {
                     // A name is declared once — except a getter and a setter of
                     // the same staticness, which together are one accessor.
                     let pair = |a: &MemberKind, b: &MemberKind| {
@@ -1210,7 +1228,8 @@ impl Parser {
                         )
                     };
                     let clash = members.iter().any(|m: &ClassMember| {
-                        matches!(&m.key, Expr::Str(n) if n == k)
+                        !m.computed
+                            && matches!(&m.key, Expr::Ident(n) if n == k)
                             && !(pair(&m.kind, &member.kind) && m.is_static == member.is_static)
                     });
                     if clash {
@@ -1285,8 +1304,20 @@ impl Parser {
                 is_generator = true;
             }
         }
-        // The member key (computed `[expr]`, string, number, or identifier).
-        let (key, computed) = self.parse_property_key()?;
+        // The member key (computed `[expr]`, string, number, identifier, or the
+        // private name only a class element can have).
+        let (key, computed) = match self.tok().clone() {
+            Tok::Ident(s) if is_private(&s) => {
+                if s == "#constructor" {
+                    return Err(
+                        "SyntaxError: Classes may not have a field named 'constructor'".to_string(),
+                    );
+                }
+                self.advance();
+                (Expr::Ident(s), false)
+            }
+            _ => self.parse_property_key()?,
+        };
         // 15.7.1: a class's `prototype` is fixed, and `constructor` is a method.
         if let (Expr::Str(k), false) = (&key, computed) {
             if is_static && k == "prototype" {
@@ -1377,7 +1408,7 @@ impl Parser {
                     self.advance();
                     Ok((Expr::Str(crate::host::fmt_number(n)), false))
                 }
-                Tok::Ident(s) => {
+                Tok::Ident(s) if !is_private(&s) => {
                     self.advance();
                     Ok((Expr::Str(s), false))
                 }
@@ -2192,6 +2223,9 @@ impl Parser {
             if self.eat_punct(".") {
                 let pos = self.pos_here();
                 let property = self.ident_name()?;
+                if is_private(&property) && matches!(e, Expr::Super) {
+                    return Err("SyntaxError: Unexpected private field".to_string());
+                }
                 self.check_private_in_scope(&property)?;
                 e = Expr::Member {
                     object: Box::new(e),
@@ -2497,6 +2531,19 @@ impl Parser {
                         if self.strict =>
                     {
                         Err("SyntaxError: Unexpected strict mode reserved word".to_string())
+                    }
+                    // `#x` stands alone only as the left operand of `in` (13.10).
+                    _ if is_private(&s) => {
+                        self.check_private_in_scope(&s)?;
+                        let before_in = matches!(
+                            self.toks.get(self.pos + 1).map(|t| &t.tok),
+                            Some(Tok::Ident(k)) if k == "in"
+                        );
+                        if !before_in {
+                            return Err(self.unexpected());
+                        }
+                        self.advance();
+                        Ok(Expr::Ident(s))
                     }
                     _ => {
                         if self.in_binding {
@@ -2861,6 +2908,7 @@ fn field_parser(src: &str, base: Option<u32>) -> Result<Parser, String> {
         in_generator: false,
         in_async: false,
         no_in: false,
+        outer_private: Vec::new(),
         class_scopes: Vec::new(),
         labels: Vec::new(),
         strict: false,

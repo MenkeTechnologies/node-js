@@ -457,13 +457,7 @@ pub fn share_array_buffer(ab: &Value, off: usize, len: usize) -> Value {
         if let Some(p) = h.native_proto("Buffer") {
             h.set_proto(&obj, p);
         }
-        for k in [
-            "buffer",
-            "length",
-            "byteLength",
-            "byteOffset",
-            "BYTES_PER_ELEMENT",
-        ] {
+        for k in super::typedarray::VIEW_SLOTS {
             h.hide_prop(&obj, k);
         }
         obj

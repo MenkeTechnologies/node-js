@@ -189,7 +189,7 @@ fn run_in_context(code: &str, sandbox: Option<&Value>) -> Result<Value, String> 
         Some(s) => with_host(|h| match h.get(s) {
             Some(JsObj::Object(p)) => p
                 .iter()
-                .filter(|(k, _)| !k.starts_with("@@") && !k.starts_with('#'))
+                .filter(|(k, _)| !k.starts_with("@@"))
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect(),
             _ => Vec::new(),

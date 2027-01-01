@@ -1,0 +1,15 @@
+class M extends Map{y=1;['z'+1]=2; f=()=>this.size} console.log(new M([[1,2]]),new M().f(),Object.keys(new M));
+class Er extends Error{code='E';constructor(m){super(m);this.name='Er'}} const e=new Er('q');console.log(e.code,Object.keys(e),e.name,String(e));
+class Ar extends Array{k=1} console.log(new Ar(1,2),Object.keys(new Ar(1,2)));
+class F extends Function{k=1} console.log(new F('return 1').k); class P extends Promise{k=1} console.log(new P(()=>{}).k); class U extends Uint8Array{k=1} console.log(new U(2).k,new U(2)); class D extends Date{k=1} console.log(new D(0).k,new D(0)); class R extends RegExp{k=1} console.log(new R('a').k,new R('a'));
+class S2 extends Set{k=1} console.log(new S2([1]).k);class EE extends require('events'){k=1} console.log(new EE().k);class St extends String{k=1}console.log(new St('ab').k,new St('ab'));
+class Ob{constructor(){return new Proxy({},{defineProperty(t,k,d){console.log('def',k);return Reflect.defineProperty(t,k,d)}})}} class Od extends Ob{a=1;#p=3;q(){return this.#p} static t(o){return o.#p}} const od=new Od;console.log(od.a,Od.t(od));
+class Ret{constructor(o){return o}} class Stamp extends Ret{#s;constructor(o,v){super(o);this.#s=v} static get(o){return o.#s} static has(o){return #s in o}} const fz=Object.freeze({});new Stamp(fz,5);console.log(Stamp.get(fz),Stamp.has(fz),Stamp.has({}));try{new Stamp(fz,6)}catch(e){console.log(e.message)} const ff=()=>{};new Stamp(ff,1);console.log(Stamp.get(ff));
+const mk=()=>new Proxy({},{defineProperty(t,k,d){console.log('def',k,d);return Reflect.defineProperty(t,k,d)},set(t,k,v,r){console.log('set',k);return Reflect.set(t,k,v,r)}});
+class Oa{constructor(){return mk()}} class Oe extends Oa{constructor(){super();this.z=1}b=2} new Oe;
+const t=f=>{try{console.log(f())}catch(e){console.log(e.name+': '+e.message)}};
+class Bc{constructor(o){return o}} class Cc extends Bc{#m(){}} const oo={};new Cc(oo);t(()=>new Cc(oo));
+class Fz{constructor(){Object.preventExtensions(this)}} class Gz extends Fz{x=1} t(()=>new Gz().x); class Hz extends Fz{#x=1;g(){return this.#x}} t(()=>new Hz().g());
+class Sz{set x(v){console.log('setter')}} class Tz extends Sz{x=1} t(()=>new Tz().x);
+class K{constructor(){Object.defineProperty(this,'x',{value:1})}} class L extends K{x=2} t(()=>new L().x);
+console.log(Reflect.construct(function(){return new.target},[],Array)===Array);

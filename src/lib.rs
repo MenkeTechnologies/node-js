@@ -99,7 +99,7 @@ pub fn compile_completion_strict(
     src: &str,
     caller_strict: bool,
 ) -> Result<compiler::Program, String> {
-    compile_completion_in(src, caller_strict, false, false)
+    compile_completion_in(src, caller_strict, false, false, Vec::new())
 }
 
 /// As [`compile_completion_strict`], for a direct `eval` that may be running
@@ -109,8 +109,9 @@ pub fn compile_completion_in(
     caller_strict: bool,
     allow_super: bool,
     in_with: bool,
+    private_names: Vec<String>,
 ) -> Result<compiler::Program, String> {
-    let stmts = parser::parse_eval(src, allow_super, caller_strict)?;
+    let stmts = parser::parse_eval(src, allow_super, caller_strict, private_names)?;
     with_source(
         compiler::compile_completion_strict(&stmts, false, caller_strict, in_with),
         src,

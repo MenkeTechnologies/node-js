@@ -3580,3 +3580,21 @@ node's own JavaScript over native handles. Each row is pinned by a case under
 | `fs.watch(dir)` | an FSWatcher | `fs.watch is not a function` |
 | `fs.globSync(p, { cwd, exclude })`, `{a,b}`, `[ab]` | minimatch | `*`, `?` and `**` only, always from the working directory |
 | `crypto.subtle.importKey`, `encrypt`, `sign`, `deriveBits`, … | supported | `is not a function`; only `digest` exists |
+
+## FIXED in round 29 — classes, private names, exotic instances, verified against node v26.15.1
+
+Pinned in `tests/cases/` (a program beside the stdout node printed for it),
+replayed by `tests/reference_cases.rs`.
+
+| Case | node | was |
+|---|---|---|
+| `const mk = B => class X extends B { hi() { return 'X' + super.hi() } }`, `new (mk(mk(Base)))().hi()`; two classes of one name | `super` starts from the method's own home object | resolved by class NAME: `Maximum call stack size exceeded`; the other class's method |
+| `class A { #x = 1; a() { return this.#x } } class B extends A { #x = 2; b() { return this.#x } }` | two private names, `1 2` | one slot keyed by spelling, `2 2`; two classes from one factory passed each other's brand checks |
+| private fields on a `Map`, `Error`, `Array`, `Promise`, function or frozen instance | work | `Cannot read private member … from an object whose class did not declare it` |
+| `{ '#a': 1 }` | `{ '#a': 1 }` | `{}`: every key starting with `#` was hidden |
+| `super.m?.()`, `super.x` in a field initializer | called on `this` | `Cannot read properties of undefined` |
+| `m = new Map; m.f = () => 3; m.f()`; `m.get = …` | the own property | `m.f is not a function`; the override was ignored |
+| a base constructor returning a Proxy or Promise | becomes `this`; fields are defined on it | ignored |
+| `u = new Uint8Array(2); u.length = 5` | ignored (strict: a TypeError, as for `Map.prototype.size`) | `u` became five elements long |
+| `u.foo = 'x'; Object.keys(u)`, `console.log(u)` on a typed array or Buffer | `[ '0', '1', 'foo' ]`, `Uint8Array(2) [ 0, 0, foo: 'x' ]` | the property was listed nowhere |
+| `console.log` of a Date, RegExp, boxed primitive, `WeakMap` or `ArrayBuffer` subclass, and of own properties on a Promise, `WeakMap` or `ArrayBuffer` | `D 1970-…`, `R /a/`, `[String (St): 'ab']`, `W [WeakMap] { … }` | the base class name; the properties were dropped |

@@ -299,18 +299,23 @@ fn make_view(kind: &str, buf: &Value, byte_off: usize, len: usize) -> Value {
             h.set_proto(&obj, p);
         }
         // View metadata is real but non-enumerable, as it is for a Buffer.
-        for k in [
-            "buffer",
-            "length",
-            "byteLength",
-            "byteOffset",
-            "BYTES_PER_ELEMENT",
-        ] {
+        for k in VIEW_SLOTS {
             h.hide_prop(&obj, k);
         }
         obj
     })
 }
+
+/// What a typed array or Buffer exposes about its window. The accessors belong
+/// to `%TypedArray%.prototype`; here each view carries the values itself, so a
+/// listing of a view's own properties must leave these out.
+pub const VIEW_SLOTS: [&str; 5] = [
+    "buffer",
+    "length",
+    "byteLength",
+    "byteOffset",
+    "BYTES_PER_ELEMENT",
+];
 
 /// ToIntegerOrInfinity (7.1.5): truncation, with NaN as 0.
 fn integer_or_infinity(n: f64) -> f64 {

@@ -1159,8 +1159,6 @@ fn regexp_key(h: &crate::host::JsHost, v: &Value) -> Option<(String, String)> {
 }
 /// An object's INTERNAL slots — the `@@`-prefixed keys that carry brand state
 /// (`@@ms`, `@@buffer`, `@@kind`) and are deliberately absent from `object_of`.
-/// Private class fields (`#`-prefixed) stay excluded: node's `deepStrictEqual`
-/// compares own ENUMERABLE properties, and a private field is neither.
 fn internals_of(h: &crate::host::JsHost, v: &Value) -> Vec<(String, Value)> {
     match h.get(v) {
         Some(JsObj::Object(p)) => p
@@ -1181,7 +1179,7 @@ fn object_of(h: &crate::host::JsHost, v: &Value) -> Vec<(String, Value)> {
     match h.get(v) {
         Some(JsObj::Object(p)) => p
             .iter()
-            .filter(|(k, _)| !k.starts_with("@@") && !k.starts_with('#'))
+            .filter(|(k, _)| !k.starts_with("@@"))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect(),
         _ => Vec::new(),

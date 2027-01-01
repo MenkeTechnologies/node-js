@@ -877,7 +877,7 @@ pub(super) fn header_values(headers: &Value) -> Vec<(String, Value)> {
     with_host(|h| match h.get(headers) {
         Some(JsObj::Object(p)) => p
             .iter()
-            .filter(|(k, _)| !k.starts_with("@@") && !k.starts_with('#'))
+            .filter(|(k, _)| !k.starts_with("@@"))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect(),
         Some(JsObj::Array(flat)) => flat
@@ -906,7 +906,7 @@ fn object_pairs(obj: &Value) -> Vec<(String, String)> {
     with_host(|h| match h.get(obj) {
         Some(JsObj::Object(p)) => p
             .iter()
-            .filter(|(k, _)| !k.starts_with("@@") && !k.starts_with('#'))
+            .filter(|(k, _)| !k.starts_with("@@"))
             .map(|(k, v)| (k.clone(), h.str_of(v)))
             .collect(),
         _ => Vec::new(),

@@ -124,6 +124,10 @@ pub mod ops {
     pub const WITH_FN: u16 = 86; // [name] -> [fn, this]; the callee of `name(...)` and the `with` object that is its `this`
     pub const CALL_THIS: u16 = 87; // [callable, this, args...] -> call with an explicit `this`
     pub const APPLY_THIS: u16 = 88; // [callable, this, argsArray] -> call with an explicit `this` and spread args
+    pub const PRIVATE_NAME: u16 = 93; // [text, class, brand] -> Int; declare a private name for this evaluation of the class
+    pub const PRIVATE_GET: u16 = 94; // [recv, name] -> value; `recv.#x`
+    pub const PRIVATE_SET: u16 = 95; // [recv, name, value] -> value; `recv.#x = value`
+    pub const PRIVATE_IN: u16 = 96; // [name, obj] -> Bool; `#x in obj`
     pub const ITER_RESULT: u16 = 79; // [step] -> step; TypeError unless an object (`IteratorNext` step 3, after a `for await` step's await)
 }
 
@@ -519,13 +523,14 @@ pub struct FuncVal {
     /// `this` captured at definition time (arrow functions).
     pub this: Option<Value>,
     pub is_arrow: bool,
-    /// The owning class name for a method (drives `super` resolution). `None` for
-    /// plain functions/arrows.
-    pub home_class: Option<String>,
+    /// The owning class of a method or constructor (drives `super` resolution),
+    /// by value: two classes may share a name, or have none. `None` for plain
+    /// functions.
+    pub home_class: Option<Value>,
     /// Whether that method is a STATIC one. `super.x` resolves against a
     /// different object in each case — the parent constructor for a static
     /// method, the parent's prototype for an instance method — and the class
-    /// name alone cannot tell them apart, since both carry the same one.
+    /// alone cannot tell them apart, since both carry the same one.
     pub home_static: bool,
     /// The object literal a shorthand method was defined in, for `super` inside
     /// it. A class method resolves `super` through `home_class` instead; this
@@ -816,9 +821,54 @@ pub struct ClassVal {
     /// anonymous function definition, so 15.7.10 NamedEvaluation applies to its
     /// result — it cannot be re-derived at run time (a field initialised from an
     /// already-anonymous function held elsewhere must not be renamed).
-    pub fields: Vec<(String, Value, bool)>,
+    pub fields: Vec<(FieldKey, Value, bool)>,
+    /// The private methods and accessors every instance receives before its
+    /// fields are initialized.
+    pub private_methods: Vec<(PrivateId, PrivateElement)>,
     /// The FuncDef holding the class's source span (`String(C)`).
     pub source_def: Option<usize>,
+}
+
+/// The identity of a declared private name.
+pub type PrivateId = u32;
+
+/// A private name (15.7.14). Each evaluation of a class body declares its own,
+/// so a subclass reusing a name, or a second class made by the same factory,
+/// never reaches the other's element.
+pub struct PrivateName {
+    /// The source spelling, `#` included.
+    pub text: String,
+    /// The declaring class's own name, which a failed brand check reports.
+    pub class: String,
+    pub brand: i64,
+}
+
+/// What a private name was declared as, carried by `ops::PRIVATE_NAME`: V8 words
+/// a failed brand check differently for each.
+pub mod brand {
+    pub const FIELD: i64 = 0;
+    /// An instance method or accessor.
+    pub const METHOD: i64 = 1;
+    /// A static method or accessor.
+    pub const STATIC_METHOD: i64 = 2;
+}
+
+/// A private element (6.2.10).
+#[derive(Clone)]
+pub enum PrivateElement {
+    Field(Value),
+    Method(Value),
+    Accessor {
+        get: Option<Value>,
+        set: Option<Value>,
+    },
+}
+
+/// The name a class field is defined under.
+#[derive(Clone)]
+pub enum FieldKey {
+    Public(String),
+    Private(PrivateId),
 }
 
 /// The result of resolving `super.name`: a getter to invoke (accessor property)
@@ -1148,13 +1198,10 @@ pub struct JsHost {
     /// Heap objects sealed against new properties by `Object.preventExtensions`,
     /// `Object.seal` or `Object.freeze`.
     non_extensible: HashSet<u32>,
-    /// Private names (`#m`) declared as a METHOD or accessor rather than as a
-    /// field, for the brand-check error text: node distinguishes `Receiver must
-    /// be an instance of class C` (a private method or accessor) from `Cannot
-    /// read private member #x …` (a private field). Which class is answered by
-    /// the running method's home class, not by this set, so two classes
-    /// declaring the same private method name stay exact.
-    private_methods: HashSet<String>,
+    /// Every private name declared so far, indexed by [`PrivateId`].
+    private_names: Vec<PrivateName>,
+    /// The `[[PrivateElements]]` of every object, by heap index and name.
+    private_elements: rustc_hash::FxHashMap<(u32, PrivateId), PrivateElement>,
     /// The ELIDED element positions of each array, by heap index. Absent (the
     /// overwhelmingly common case) means the array is dense.
     ///
@@ -1199,9 +1246,6 @@ pub struct JsHost {
     /// instance recover its constructor name (for `util.inspect` prefix and
     /// `obj.constructor.name`).
     proto_class: HashMap<u32, Value>,
-    /// Class constructor values by name, so a running method's `home_class` name
-    /// resolves to its class value (for `super`).
-    class_registry: HashMap<String, Value>,
     /// Well-known prototype objects for the builtin error constructors, by name.
     error_protos: HashMap<String, Value>,
     /// The template object of each tagged-template SITE, keyed by the chunk that
@@ -1560,7 +1604,8 @@ impl JsHost {
             accessors: HashMap::new(),
             prop_attrs: HashMap::new(),
             non_extensible: HashSet::new(),
-            private_methods: HashSet::new(),
+            private_names: Vec::new(),
+            private_elements: rustc_hash::FxHashMap::default(),
             array_holes: HashMap::new(),
             super_replacement: None,
             derived_ctor_next: false,
@@ -1572,7 +1617,6 @@ impl JsHost {
             buffer_pool: None,
             object_proto: Value::Undef,
             proto_class: HashMap::new(),
-            class_registry: HashMap::new(),
             error_protos: HashMap::new(),
             template_objects: HashMap::new(),
             native_protos: HashMap::new(),
@@ -2206,9 +2250,9 @@ impl JsHost {
     }
 
     /// Whether own property `owner[key]` shows up in `for-in`/`Object.keys`.
-    /// Internal slots (`@@…`) and private class fields (`#…`) never do.
+    /// Internal slots (`@@…`) never do.
     pub fn is_enumerable(&self, owner: &Value, key: &str) -> bool {
-        !key.starts_with("@@") && !key.starts_with('#') && self.prop_attrs(owner, key).enumerable
+        !key.starts_with("@@") && self.prop_attrs(owner, key).enumerable
     }
 
     /// Mark `owner[key]` non-enumerable, leaving it writable/configurable — the
@@ -2684,25 +2728,66 @@ impl JsHost {
         self.alloc(JsObj::Array(items))
     }
 
-    /// Record that `name` was declared as a private method or accessor.
-    pub fn note_private_method(&mut self, name: &str) {
-        self.private_methods.insert(name.to_string());
+    /// Declare a private name: a fresh identity for this evaluation of its class.
+    pub fn declare_private_name(&mut self, name: PrivateName) -> PrivateId {
+        self.private_names.push(name);
+        (self.private_names.len() - 1) as PrivateId
     }
 
-    /// Whether `name` was declared as a private method/accessor by some class,
-    /// as opposed to a private field.
-    pub fn is_private_method(&self, name: &str) -> bool {
-        self.private_methods.contains(name)
+    /// The private element `id` of `recv` itself. Private elements are never
+    /// inherited, and any object can carry one: a base constructor may return
+    /// whatever object it likes as the instance.
+    fn private_element(&self, recv: &Value, id: PrivateId) -> Option<&PrivateElement> {
+        match recv {
+            Value::Obj(i) => self.private_elements.get(&(*i, id)),
+            _ => None,
+        }
     }
 
-    /// The name of the class whose body the running function belongs to. Only a
-    /// method of that class can even mention its private names, so this is the
-    /// class a failed brand check must name.
-    /// The `super` binding of the frame now running: the owning class name,
-    /// whether the method is static, and the home object of an object-literal
-    /// method. An ARROW captures all three at creation, the way it captures
-    /// `this` — `super` inside an arrow means the enclosing METHOD's `super`.
-    /// Whether the activation now running is strict code.
+    /// Whether `recv` carries the private name `id` (`#x in recv`).
+    pub fn has_private(&self, recv: &Value, id: PrivateId) -> bool {
+        self.private_element(recv, id).is_some()
+    }
+
+    /// `PrivateFieldAdd` / `PrivateMethodOrAccessorAdd` (7.3.28-29): `false`
+    /// when `obj` already carries `id`.
+    fn add_private(&mut self, obj: &Value, id: PrivateId, element: PrivateElement) -> bool {
+        match obj {
+            Value::Obj(i) => match self.private_elements.entry((*i, id)) {
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(element);
+                    true
+                }
+                std::collections::hash_map::Entry::Occupied(_) => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// Make `class_val` the home class of method `func`, the class its `super`
+    /// resolves against.
+    fn set_home_class(&mut self, func: &Value, class_val: &Value, is_static: bool) {
+        if let Some(JsObj::Func(f)) = self.get_mut(func) {
+            f.home_class = Some(class_val.clone());
+            f.home_static = is_static;
+        }
+    }
+
+    /// What V8 calls private name `id` when `in` is given a primitive: an
+    /// instance method is looked for by its class's brand.
+    pub fn private_in_text(&self, id: PrivateId) -> &str {
+        let name = &self.private_names[id as usize];
+        match name.brand {
+            brand::METHOD => &name.class,
+            _ => &name.text,
+        }
+    }
+
+    /// The source spelling of private name `id`, `#` included.
+    pub fn private_text(&self, id: PrivateId) -> &str {
+        &self.private_names[id as usize].text
+    }
+
     /// Whether `v` is a function whose own body is SLOPPY — not an arrow, and
     /// with no `'use strict'` of its own or inherited from its script. This is
     /// the receiver test the `arguments`/`caller` poison pill keys on: node
@@ -2736,35 +2821,6 @@ impl JsHost {
         if let Some(f) = self.frames.last_mut() {
             f.strict = true;
         }
-    }
-
-    pub fn current_home(&self) -> (Option<String>, bool, Option<Value>) {
-        (
-            self.current_home_class_name(),
-            self.frame().home_static,
-            self.frame().home_object.clone(),
-        )
-    }
-
-    pub fn current_home_class_name(&self) -> Option<String> {
-        match self.get(&self.current_home_class()?) {
-            Some(JsObj::Class(c)) => Some(c.name.clone()),
-            _ => None,
-        }
-    }
-
-    /// Whether `recv` itself carries the private name `key`. Private elements
-    /// are never inherited — `Object.create(instance)` has none of its
-    /// prototype's — so a private METHOD is installed on every instance when it
-    /// is constructed (see [`install_private_methods`]) rather than found one
-    /// link up on the class prototype.
-    pub fn has_private(&self, recv: &Value, key: &str) -> bool {
-        let owns = match self.get(recv) {
-            Some(JsObj::Object(p)) => p.contains_key(key),
-            Some(JsObj::Class(c)) => c.statics.contains_key(key),
-            _ => false,
-        };
-        owns || self.own_accessor(recv, key).is_some() || self.fn_prop(recv, key).is_some()
     }
 
     /// `C.prototype` of the class whose method is running.
@@ -3619,6 +3675,18 @@ impl JsHost {
         false
     }
 
+    /// The private names the enclosing class bodies bind, for a direct `eval`.
+    pub fn private_names_in_scope(&self) -> Vec<String> {
+        let mut names = Vec::new();
+        let mut env = Some(self.cur_env());
+        while let Some(e) = env {
+            let e = e.borrow();
+            names.extend(e.vars.keys().filter(|n| crate::ast::is_private(n)).cloned());
+            env = e.parent.clone();
+        }
+        names
+    }
+
     /// The `with` binding objects `name` would be looked up on, innermost first,
     /// stopping at the first ordinary scope that binds it: an inner binding
     /// shadows every object beyond it.
@@ -4021,31 +4089,28 @@ impl JsHost {
         self.frame().home_class.clone()
     }
 
-    /// The running method's `(home_class, is_static, home_object)`, for the
-    /// `super.x` lookup that has to leave the host borrow (see `b_super_get`).
+    /// The running method's `(home_class, is_static, home_object)` — its
+    /// `super` binding, which an arrow captures at creation the way it captures
+    /// `this`, and which the `super.x` lookup in `b_super_get` needs outside the
+    /// host borrow.
     pub fn super_home(&self) -> (Option<Value>, bool, Option<Value>) {
         let f = self.frame();
         (f.home_class.clone(), f.home_static, f.home_object.clone())
     }
 
-    /// The `(super_constructor, this_class_fields)` for a running constructor's
-    /// `super(...)`, derived from the frame's home class. The first is `None`
+    /// The super constructor for a running constructor's `super(...)`, derived
+    /// from the frame's home class. `None`
     /// for a BASE class (no heritage, so `super()` is a syntax-level misuse) and
     /// otherwise GetSuperConstructor (15.7.15 / 13.3.7.2): the home class's
     /// CURRENT `[[Prototype]]`, which `Object.setPrototypeOf` can have replaced
     /// since the `extends` clause ran — `null` when there is none.
-    pub fn super_context(&self) -> (Option<Value>, Vec<(String, Value, bool)>) {
-        let Some(cv) = self.current_home_class() else {
-            return (None, Vec::new());
-        };
+    pub fn super_constructor(&self) -> Option<Value> {
+        let cv = self.current_home_class()?;
         match self.get(&cv) {
-            Some(JsObj::Class(c)) => (
-                c.parent
-                    .as_ref()
-                    .map(|_| self.class_ctor_parent(&cv).unwrap_or_else(|| self.null())),
-                c.fields.clone(),
-            ),
-            _ => (None, Vec::new()),
+            Some(JsObj::Class(c)) if c.parent.is_some() => {
+                Some(self.class_ctor_parent(&cv).unwrap_or_else(|| self.null()))
+            }
+            _ => None,
         }
     }
 
@@ -5442,57 +5507,76 @@ impl JsHost {
                 _ => "String",
             },
         };
-        let head = format!("[{ctor}: {}]", self.inspect_lvl(&prim, indent, st));
-        // Extra own properties still print, as `[String: 'ab'] { tag: 1 }`. The
-        // boxed characters are NOT extras — node hides the index properties of
-        // a String wrapper, showing only what was added to it.
-        let width = if ctor == "String" {
-            self.str_of(&prim).chars().count()
-        } else {
-            0
+        // node's `getBoxedBase`: a subclass is named in parentheses.
+        let sub = match self.ctor_name(v) {
+            n if n.is_empty() || n == ctor => String::new(),
+            n => format!(" ({n})"),
         };
-        let extras: Vec<String> = match self.get(v) {
-            Some(JsObj::Object(p)) => p
-                .iter()
-                .filter(|(k, _)| {
-                    !k.starts_with("@@")
-                        && !k.starts_with('#')
-                        && self.prop_attrs(v, k).enumerable
-                        && !k.parse::<usize>().is_ok_and(|i| i < width)
-                })
-                .map(|(k, val)| {
-                    format!("{}: {}", fmt_key(k), self.inspect_lvl(val, indent + 2, st))
-                })
-                .collect(),
-            _ => Vec::new(),
-        };
-        if extras.is_empty() {
-            return Some(head);
-        }
-        Some(self.render_based(&extras, &head, indent, st))
+        let head = format!("[{ctor}{sub}: {}]", self.inspect_lvl(&prim, indent, st));
+        let parts = self.own_prop_parts(v, indent, st);
+        Some(self.render_based(&parts, &head, indent, st))
     }
 
-    /// The `key: value` parts for own properties a script attached to an exotic
-    /// whose contents are internal slots — `new Map([['k',1]])` with `m.x = 5`
-    /// prints `Map(1) { 'k' => 1, x: 5 }`.
-    fn side_table_parts(&self, v: &Value, indent: usize, st: &mut InspectCycles) -> Vec<String> {
-        self.fn_prop_keys(v)
+    /// The `key: value` parts for the own enumerable properties of a value whose
+    /// contents are internal slots, string keys before symbols: `m.x = 5` on a
+    /// Map prints `Map(1) { 'k' => 1, x: 5 }`.
+    fn own_prop_parts(&self, v: &Value, indent: usize, st: &mut InspectCycles) -> Vec<String> {
+        // The indexed contents of a String wrapper or a byte view are its value,
+        // not extras.
+        let indexed = match self.get(v) {
+            Some(JsObj::Object(p)) => match p.get("@@primitive") {
+                Some(prim) => self.str_of(prim).chars().count(),
+                None => crate::stdlib::typedarray::elems_display(self, v).len(),
+            },
+            Some(JsObj::Array(items)) => items.len(),
+            _ => 0,
+        };
+        let names = self
+            .own_enum_key_names(v)
             .into_iter()
-            .filter(|k| {
-                !k.starts_with("@@")
-                    && !k.starts_with('#')
-                    && !is_symbol_key(k)
-                    && self.prop_attrs(v, k).enumerable
-            })
-            .map(|k| {
-                let val = self.fn_prop(v, &k).unwrap_or(Value::Undef);
-                format!(
-                    "{}: {}",
-                    fmt_key(&k),
-                    self.inspect_lvl(&val, indent + 2, st)
-                )
+            .filter(|k| !array_index(k).is_some_and(|i| (i as usize) < indexed))
+            .map(|k| (fmt_key(&k), k));
+        let symbols = self
+            .own_enum_symbol_names(v)
+            .into_iter()
+            .filter_map(|k| Some((self.inspect(&self.symbol_of_key(&k)?), k)));
+        names
+            .chain(symbols)
+            .map(|(shown, k)| match self.accessor_label(v, &k) {
+                Some(label) => format!("{shown}: [{label}]"),
+                None => {
+                    let val = match self.get(v) {
+                        Some(JsObj::Object(p)) => p.get(&k).cloned(),
+                        _ => self.fn_prop(v, &k),
+                    };
+                    let val = self.inspect_lvl(&val.unwrap_or(Value::Undef), indent + 2, st);
+                    format!("{shown}: {val}")
+                }
             })
             .collect()
+    }
+
+    /// The own enumerable symbol keys of `v`, in their internal spelling.
+    fn own_enum_symbol_names(&self, v: &Value) -> Vec<String> {
+        let keys = match self.get(v) {
+            Some(JsObj::Object(p)) => p.keys().cloned().collect(),
+            _ => self.fn_prop_keys(v),
+        };
+        keys.iter()
+            // An accessor holds its place in the order under a marker.
+            .map(|k| k.strip_prefix(ORD_MARKER).unwrap_or(k))
+            .filter(|k| is_symbol_key(k) && self.prop_attrs(v, k).enumerable)
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// node's `getPrefix` for a Date or RegExp, whose literal form needs no
+    /// name: the constructor is shown only for an instance of a subclass.
+    fn literal_prefix(&self, v: &Value, builtin: &str) -> String {
+        match self.ctor_name(v) {
+            n if n.is_empty() || n == builtin => String::new(),
+            n => format!("{n} "),
+        }
     }
 
     fn inspect_tag(&self, v: &Value) -> Option<String> {
@@ -5544,9 +5628,7 @@ impl JsHost {
     /// `compact` threshold by it — `util.inspect([new Date(0), null], { compact:
     /// 1 })` stays on one line. Charging them a level broke exactly those groups.
     fn renders_without_expanding(&self, v: &Value) -> bool {
-        let plain_props = |p: &IndexMap<String, Value>| {
-            p.keys().all(|k| k.starts_with("@@") || k.starts_with('#'))
-        };
+        let plain_props = |p: &IndexMap<String, Value>| p.keys().all(|k| k.starts_with("@@"));
         match self.get(v) {
             // A regex never recurses, with or without its hidden `lastIndex`.
             Some(JsObj::RegExp(_)) => true,
@@ -5632,25 +5714,13 @@ impl JsHost {
                 // Own enumerable properties a script added follow the literal:
                 // `/x/g { y: 2 }`.
                 Some(JsObj::RegExp(r)) => {
-                    let body = format!("/{}/{}", r.source, r.flags);
+                    let prefix = self.literal_prefix(v, "RegExp");
+                    let body = format!("{prefix}/{}/{}", r.source, r.flags);
                     let mut inner: Vec<String> = Vec::new();
                     if inspect_show_hidden() {
                         inner.push(format!("[lastIndex]: {}", r.last_index.get()));
                     }
-                    for k in self.fn_prop_keys(v) {
-                        if k.starts_with("@@")
-                            || k.starts_with('#')
-                            || !self.prop_attrs(v, &k).enumerable
-                        {
-                            continue;
-                        }
-                        let val = self.fn_prop(v, &k).unwrap_or(Value::Undef);
-                        inner.push(format!(
-                            "{}: {}",
-                            fmt_key(&k),
-                            self.inspect_lvl(&val, indent + 2, st)
-                        ));
-                    }
+                    inner.extend(self.own_prop_parts(v, indent, st));
                     if inner.is_empty() {
                         return body;
                     }
@@ -5701,17 +5771,7 @@ impl JsHost {
                         .enumerate()
                         .map(|(i, x)| format!("'{i}': {}", self.inspect_lvl(x, indent + 2, st)))
                         .collect();
-                    for k in self.fn_prop_keys(v) {
-                        if k.starts_with("@@") || !self.prop_attrs(v, &k).enumerable {
-                            continue;
-                        }
-                        let val = self.fn_prop(v, &k).unwrap_or(Value::Undef);
-                        inner.push(format!(
-                            "{}: {}",
-                            fmt_key(&k),
-                            self.inspect_lvl(&val, indent + 2, st)
-                        ));
-                    }
+                    inner.extend(self.own_prop_parts(v, indent, st));
                     if inner.is_empty() {
                         return "[Arguments] {}".into();
                     }
@@ -5724,11 +5784,7 @@ impl JsHost {
                     let prop_keys: Vec<String> = self
                         .fn_prop_keys(v)
                         .into_iter()
-                        .filter(|k| {
-                            !k.starts_with("@@")
-                                && !k.starts_with('#')
-                                && self.prop_attrs(v, k).enumerable
-                        })
+                        .filter(|k| !k.starts_with("@@") && self.prop_attrs(v, k).enumerable)
                         .collect();
                     // An own enumerable SYMBOL-keyed property renders after the
                     // string keys as `Symbol(desc): value`, as it does on an
@@ -5925,12 +5981,15 @@ impl JsHost {
                             "[buffer]: ArrayBuffer {{ [byteLength]: {buf_len} }}"
                         ));
                     }
+                    let own = self.own_prop_parts(v, indent, st);
+                    let has_props = show_hidden || !own.is_empty();
+                    inner.extend(own);
                     self.render_array(
                         &inner,
                         &vals,
                         indent,
                         ArrayLayout {
-                            has_props: show_hidden,
+                            has_props,
                             has_tail: remaining > 0,
                             base: &base,
                         },
@@ -5960,6 +6019,7 @@ impl JsHost {
                             .unwrap_or(0.0);
                         parts.insert(1, format!("maxByteLength: {}", fmt_number(max)));
                     }
+                    parts.extend(self.own_prop_parts(v, indent, st));
                     self.render_object(
                         &parts,
                         &self.builtin_prefix(v, "ArrayBuffer", None),
@@ -6017,19 +6077,14 @@ impl JsHost {
                 Some(JsObj::Object(props))
                     if props.get("@@native").map(|t| self.str_of(t)).as_deref() == Some("Date") =>
                 {
-                    let base = crate::stdlib::date::inspect_with_host(self, v);
+                    let base = format!(
+                        "{}{}",
+                        self.literal_prefix(v, "Date"),
+                        crate::stdlib::date::inspect_with_host(self, v)
+                    );
                     // Own properties added to a Date follow the date itself, the
                     // way node appends them: `2020-01-01T00:00:00.000Z { x: 1 }`.
-                    let extra = self.side_table_parts(v, indent, st);
-                    let mut inner: Vec<String> = props
-                        .iter()
-                        .filter(|(k, _)| !k.starts_with("@@") && !k.starts_with('#'))
-                        .map(|(k, val)| format!("{k}: {}", self.inspect_lvl(val, indent + 2, st)))
-                        .collect();
-                    inner.extend(extra);
-                    if inner.is_empty() {
-                        return base;
-                    }
+                    let inner = self.own_prop_parts(v, indent, st);
                     self.render_based(&inner, &base, indent, st)
                 }
                 // A `Buffer` renders as `<Buffer 01 02 03>` — hex bytes, capped
@@ -6087,6 +6142,11 @@ impl JsHost {
                         let more = bytes.len() - MAX;
                         let unit = if more == 1 { "byte" } else { "bytes" };
                         out.push_str(&format!(" ... {more} more {unit}"));
+                    }
+                    // node appends what `inspect(extras, { breakLength: Infinity,
+                    // compact: true })` prints between its braces.
+                    for part in self.own_prop_parts(v, indent, st) {
+                        out.push_str(&format!(", {part}"));
                     }
                     out.push('>');
                     out
@@ -6162,7 +6222,7 @@ impl JsHost {
                         }
                     };
                     // Skip node-js's internal slots (`@@native`, `@@bytes`, …) and
-                    // private class fields; a real symbol-keyed own property is a
+                    // nothing else: a real symbol-keyed own property is a
                     // visible one and renders as `Symbol(desc): value`.
                     // An own ACCESSOR has no value to print: node shows the
                     // label `[Getter]` / `[Setter]` / `[Getter/Setter]` in its
@@ -6210,10 +6270,7 @@ impl JsHost {
                             // does: a native instance keeps bookkeeping (a
                             // `URLSearchParams`'s `size`) as a hidden own slot,
                             // and printing it would report a spec getter as data.
-                            None if !k.starts_with("@@")
-                                && !k.starts_with('#')
-                                && self.prop_attrs(v, k).enumerable =>
-                            {
+                            None if !k.starts_with("@@") && self.prop_attrs(v, k).enumerable => {
                                 Some((fmt_key(k), Ok(val)))
                             }
                             None => None,
@@ -6334,10 +6391,14 @@ impl JsHost {
                 // A WEAK collection never shows its contents: node prints
                 // `WeakMap { <items unknown> }` whether it holds anything or
                 // not, because the entries are not enumerable by design.
-                Some(JsObj::Map { weak: true, .. }) => "WeakMap { <items unknown> }".into(),
-                Some(JsObj::Set { weak: true, .. }) => "WeakSet { <items unknown> }".into(),
+                Some(JsObj::Map { weak: true, .. }) => {
+                    self.render_slot(v, "WeakMap", "<items unknown>", indent, st)
+                }
+                Some(JsObj::Set { weak: true, .. }) => {
+                    self.render_slot(v, "WeakSet", "<items unknown>", indent, st)
+                }
                 Some(JsObj::Map { entries, .. }) => {
-                    let extra = self.side_table_parts(v, indent, st);
+                    let extra = self.own_prop_parts(v, indent, st);
                     let prefix = self.builtin_prefix(v, "Map", Some(entries.len()));
                     if entries.is_empty() && extra.is_empty() {
                         return format!("{prefix}{{}}");
@@ -6369,7 +6430,7 @@ impl JsHost {
                     self.render_object(&inner, &prefix, indent, st)
                 }
                 Some(JsObj::Set { entries, .. }) => {
-                    let extra = self.side_table_parts(v, indent, st);
+                    let extra = self.own_prop_parts(v, indent, st);
                     let prefix = self.builtin_prefix(v, "Set", Some(entries.len()));
                     if entries.is_empty() && extra.is_empty() {
                         return format!("{prefix}{{}}");
@@ -6415,18 +6476,14 @@ impl JsHost {
                 }
                 Some(JsObj::Promise { id }) => match self.promises.get(*id as usize) {
                     Some(c) => {
-                        // `P2 [Promise] { 3 }` for an instance of a subclass.
-                        let prefix = self.builtin_prefix(v, "Promise", None);
-                        match c.state {
-                            PromiseState::Pending => format!("{prefix}{{ <pending> }}"),
-                            PromiseState::Fulfilled => {
-                                format!("{prefix}{{ {} }}", self.inspect_lvl(&c.value, 0, st))
+                        let slot = match c.state {
+                            PromiseState::Pending => "<pending>".to_string(),
+                            PromiseState::Fulfilled => self.inspect_lvl(&c.value, indent + 2, st),
+                            PromiseState::Rejected => {
+                                format!("<rejected> {}", self.inspect_lvl(&c.value, indent + 2, st))
                             }
-                            PromiseState::Rejected => format!(
-                                "{prefix}{{ <rejected> {} }}",
-                                self.inspect_lvl(&c.value, 0, st)
-                            ),
-                        }
+                        };
+                        self.render_slot(v, "Promise", &slot, indent, st)
                     }
                     None => "Promise { <pending> }".into(),
                 },
@@ -6533,6 +6590,21 @@ impl JsHost {
         self.render_based(&inner, &base, indent, st)
     }
 
+    /// A builtin whose contents are one internal slot: `Promise { 1 }`,
+    /// `WeakMap { <items unknown> }`, with own properties after it.
+    fn render_slot(
+        &self,
+        v: &Value,
+        tag: &str,
+        slot: &str,
+        indent: usize,
+        st: &mut InspectCycles,
+    ) -> String {
+        let mut inner = vec![slot.to_string()];
+        inner.extend(self.own_prop_parts(v, indent, st));
+        self.render_object(&inner, &self.builtin_prefix(v, tag, None), indent, st)
+    }
+
     /// Append a callable's own enumerable properties to its `[Function: f]` /
     /// `[class C]` base, the way `util.inspect` does: `[Function: f] { a: 1 }`.
     /// A callable with none renders as the bare base.
@@ -6543,27 +6615,7 @@ impl JsHost {
         indent: usize,
         st: &mut InspectCycles,
     ) -> String {
-        let symbols = self.fn_prop_keys(v).into_iter().filter_map(|k| {
-            // An accessor holds its place in the order under a marker.
-            let real = k.strip_prefix(ORD_MARKER).unwrap_or(&k);
-            (is_symbol_key(real) && self.prop_attrs(v, real).enumerable).then(|| real.to_string())
-        });
-        let keys: Vec<(String, String)> = self
-            .own_enum_key_names(v)
-            .into_iter()
-            .map(|k| (fmt_key(&k), k))
-            .chain(symbols.filter_map(|k| Some((self.inspect(&self.symbol_of_key(&k)?), k))))
-            .collect();
-        let inner: Vec<String> = keys
-            .into_iter()
-            .map(|(shown, k)| match self.accessor_label(v, &k) {
-                Some(label) => format!("{shown}: [{label}]"),
-                None => {
-                    let val = self.fn_prop(v, &k).unwrap_or(Value::Undef);
-                    format!("{shown}: {}", self.inspect_lvl(&val, indent + 2, st))
-                }
-            })
-            .collect();
+        let inner = self.own_prop_parts(v, indent, st);
         if inner.is_empty() {
             return base;
         }
@@ -6754,6 +6806,9 @@ impl JsHost {
         indent: usize,
         st: &InspectCycles,
     ) -> String {
+        if output.is_empty() {
+            return base.to_string();
+        }
         self.render_braced(
             output,
             &format!("{base} "),
@@ -8087,7 +8142,6 @@ fn collect_custom_renders(
             .iter()
             .filter(|(k, _)| {
                 (!k.starts_with("@@") || h.symbol_of_key(k).is_some())
-                    && !k.starts_with('#')
                     && h.prop_attrs(v, k).enumerable
             })
             .map(|(_, val)| val.clone())
@@ -8454,7 +8508,7 @@ impl JsHost {
     /// The own *enumerable* string keys of `v`, in property order — the single
     /// source of truth behind `for-in`, `Object.keys`/`values`/`entries`,
     /// object spread, `Object.assign` and `JSON.stringify`. Internal slots
-    /// (`@@…`), private fields (`#…`) and anything marked non-enumerable via
+    /// (`@@…`) and anything marked non-enumerable via
     /// `prop_attrs` are excluded.
     pub fn own_enum_key_names(&self, v: &Value) -> Vec<String> {
         self.own_key_names(v, true)
@@ -8521,7 +8575,7 @@ impl JsHost {
         // marker or from the accessor table may be symbol-keyed, and listing it
         // leaked the internal spelling: `Object.getOwnPropertyNames` of
         // `{ get [Symbol.split]() {} }` reported `'@@split'`.
-        keys.retain(|k| !k.starts_with("@@") && !k.starts_with('#'));
+        keys.retain(|k| !k.starts_with("@@"));
         // OrdinaryOwnPropertyKeys (10.1.11.1): every array-index key first, in
         // ascending numeric order, then the other string keys in creation
         // order. A function's or class's own keys (`static 2() {}`,
@@ -8548,6 +8602,24 @@ impl JsHost {
     pub fn remove_global(&mut self, name: &str) -> bool {
         self.globals.shift_remove(name).is_some()
     }
+    /// The string keys a property map holds, accessor order markers resolved and
+    /// internal slots left out.
+    fn stored_key_names<'a>(
+        &'a self,
+        owner: &'a Value,
+        props: &'a IndexMap<String, Value>,
+        enum_only: bool,
+    ) -> impl Iterator<Item = String> + 'a {
+        props
+            .keys()
+            .filter_map(|k| match k.strip_prefix(ORD_MARKER) {
+                Some(real) => Some(real.to_string()),
+                None if !k.starts_with("@@") => Some(k.clone()),
+                None => None,
+            })
+            .filter(move |k| !enum_only || self.prop_attrs(owner, k).enumerable)
+    }
+
     fn own_enum_data_keys(&self, v: &Value, enum_only: bool) -> Vec<String> {
         match self.get(v) {
             // A `Buffer` is an index-keyed exotic: its own enumerable keys are
@@ -8571,12 +8643,11 @@ impl JsHost {
                 // A view over a DETACHED buffer has no index properties at all:
                 // its own `length` still holds the old count, so reading that
                 // back left `Object.keys` listing eight names over no bytes.
-                if crate::stdlib::typedarray::view_detached_h(self, v) {
-                    return Vec::new();
-                }
                 // A Buffer counts its window onto its store; every other view
                 // reports the element count of its window onto the ArrayBuffer.
-                let n = if props.contains_key("@@bytes") {
+                let n = if crate::stdlib::typedarray::view_detached_h(self, v) {
+                    0
+                } else if props.contains_key("@@bytes") {
                     crate::stdlib::buffer::window_h(self, props).1
                 } else {
                     props
@@ -8584,17 +8655,13 @@ impl JsHost {
                         .map(|l| self.to_number(l))
                         .unwrap_or(0.0) as usize
                 };
-                (0..n).map(|i| i.to_string()).collect()
+                // Properties a script added follow the elements.
+                let added = self
+                    .stored_key_names(v, props, enum_only)
+                    .filter(|k| !crate::stdlib::typedarray::VIEW_SLOTS.contains(&k.as_str()));
+                (0..n).map(|i| i.to_string()).chain(added).collect()
             }
-            Some(JsObj::Object(props)) => props
-                .keys()
-                .filter_map(|k| match k.strip_prefix(ORD_MARKER) {
-                    Some(real) => Some(real.to_string()),
-                    None if !k.starts_with("@@") && !k.starts_with('#') => Some(k.clone()),
-                    None => None,
-                })
-                .filter(|k| !enum_only || self.prop_attrs(v, k).enumerable)
-                .collect(),
+            Some(JsObj::Object(props)) => self.stored_key_names(v, props, enum_only).collect(),
             // A STRING is an index-keyed exotic too (10.4.3): its own keys are
             // its UTF-16 code-unit indices, plus the non-enumerable `length`.
             // Without this arm every whole-object view of a string primitive was
@@ -8629,9 +8696,7 @@ impl JsHost {
                     keys.push("length".into());
                 }
                 keys.extend(self.fn_prop_keys(v).into_iter().filter(|k| {
-                    !k.starts_with("@@")
-                        && !k.starts_with('#')
-                        && (!enum_only || self.prop_attrs(v, k).enumerable)
+                    !k.starts_with("@@") && (!enum_only || self.prop_attrs(v, k).enumerable)
                 }));
                 keys
             }
@@ -8660,7 +8725,7 @@ impl JsHost {
                     // key, so a static getter enumerates where it was declared.
                     .filter_map(|k| match k.strip_prefix(ORD_MARKER) {
                         Some(real) => Some(real.to_string()),
-                        None if !k.starts_with("@@") && !k.starts_with('#') => Some(k),
+                        None if !k.starts_with("@@") => Some(k),
                         None => None,
                     })
                     .filter(|k| {
@@ -8686,9 +8751,7 @@ impl JsHost {
                 .fn_prop_keys(v)
                 .into_iter()
                 .filter(|k| {
-                    !k.starts_with("@@")
-                        && !k.starts_with('#')
-                        && (!enum_only || self.prop_attrs(v, k).enumerable)
+                    !k.starts_with("@@") && (!enum_only || self.prop_attrs(v, k).enumerable)
                 })
                 .collect(),
             _ => Vec::new(),
@@ -9007,12 +9070,6 @@ pub fn call_method(recv: &Value, name: &str, args: Vec<Value>) -> Result<Value, 
             "Cannot read properties of {} (reading '{name}')",
             with_host(|h| h.str_of(recv))
         )));
-    }
-    // `this.#m(…)` is a `[[PrivateGet]]` followed by a call, so the brand check
-    // comes first: an unbranded receiver throws here rather than reporting the
-    // method missing. Only a `#`-prefixed name pays the extra probe.
-    if name.starts_with('#') && !with_host(|h| h.has_private(recv, name)) {
-        return Err(crate::builtins::private_brand_message(name, false));
     }
     // `proxy.m(…)` is 13.3.6 `EvaluateCall`: `Get(proxy, "m")` — through the
     // `get` trap — then a call with the PROXY as `this`. The `lookup_*` shortcuts
@@ -9561,10 +9618,6 @@ fn run_user_func_full(
         let gen = make_generator(chunk, env, this_val, fv, strict, Some(def_name.clone()));
         return Ok(run_async(gen));
     }
-    let home = fv
-        .home_class
-        .as_ref()
-        .and_then(|n| with_host(|h| h.class_registry.get(n).cloned()));
     // Resolved BEFORE the borrow below: reading the function table re-enters
     // the host, and doing it inside the frame-push closure double-borrows.
     let fn_strict = with_host(|h| h.funcs.get(fv.def_id).is_some_and(|d| d.strict));
@@ -9575,7 +9628,7 @@ fn run_user_func_full(
             env,
             this_obj: this_val,
             new_target,
-            home_class: home,
+            home_class: fv.home_class.clone(),
             home_static: fv.home_static,
             home_object: fv.home_object.clone(),
             strict: fn_strict,
@@ -9799,22 +9852,10 @@ pub(crate) fn not_a_constructor(ctor: &Value) -> String {
 }
 
 /// Whether a constructor's return value is an object (so `new` yields it instead
-/// of the fresh instance). In JS "object" includes functions — the `router`
-/// package's constructor `return router` (a function) must be honored, or the
-/// returned router loses its callable identity.
+/// of the fresh instance): anything but a primitive, a Proxy, Promise or
+/// function included.
 fn returns_object(r: &Value) -> bool {
-    matches!(
-        with_host(|h| h.get(r).cloned()),
-        Some(JsObj::Object(_))
-            | Some(JsObj::Array(_))
-            | Some(JsObj::Map { .. })
-            | Some(JsObj::Set { .. })
-            | Some(JsObj::Func(_))
-            | Some(JsObj::Class(_))
-            | Some(JsObj::BoundFunc { .. })
-            | Some(JsObj::BoundMethod { .. })
-            | Some(JsObj::RegExp(_))
-    )
+    with_host(|h| !is_primitive(h, r))
 }
 
 /// Construct a `class` instance: allocate the object linked to `C.prototype`,
@@ -9906,81 +9947,237 @@ fn run_class_ctor(
     Ok(None)
 }
 
-/// `InitializeInstanceElements` step 1 (15.7.14): give `inst` every private
-/// method and accessor of the class whose prototype is `proto`, before any
-/// field initializer runs. They are held on the class prototype as a template;
-/// the instance's own copy is what the brand check finds.
-pub fn install_private_methods(proto: &Value, inst: &Value) {
+/// `InitializeInstanceElements` (7.3.33): give `inst` the private methods and
+/// accessors of class `cv`, then evaluate and define each field in order.
+pub fn init_fields(cv: &ClassVal, inst: &Value) -> Result<(), String> {
     with_host(|h| {
-        let methods: Vec<(String, Value)> = match h.get(proto) {
-            Some(JsObj::Object(p)) => p
-                .iter()
-                .filter(|(k, _)| k.starts_with('#'))
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect(),
-            _ => Vec::new(),
-        };
-        let accessors: Vec<(String, Accessor)> = h
-            .own_accessor_keys(proto)
-            .into_iter()
-            .filter(|k| k.starts_with('#'))
-            .filter_map(|k| h.own_accessor(proto, &k).map(|a| (k, a)))
-            .collect();
-        for (k, v) in methods {
-            if let Some(JsObj::Object(p)) = h.get_mut(inst) {
-                p.insert(k.clone(), v);
+        for (id, element) in &cv.private_methods {
+            if !h.add_private(inst, *id, element.clone()) {
+                return Err(type_error(&format!(
+                    "Cannot initialize private methods of class {} twice on the same object",
+                    h.private_names[*id as usize].class
+                )));
             }
-            h.hide_prop(inst, &k);
         }
-        for (k, (getter, setter)) in accessors {
-            h.set_accessor(inst, &k, getter, setter);
-            h.hide_prop(inst, &k);
-        }
-    });
-}
-
-/// Evaluate and assign a class's instance-field initializers on `inst`.
-fn init_fields(cv: &ClassVal, inst: &Value) -> Result<(), String> {
-    install_private_methods(&cv.proto, inst);
-    for (name, thunk, name_anon) in &cv.fields {
-        init_one_field(inst, name, thunk, *name_anon)?;
+        Ok(())
+    })?;
+    for (key, thunk, name_anon) in &cv.fields {
+        init_one_field(inst, key, thunk, *name_anon)?;
     }
     Ok(())
 }
 
-/// Evaluate ONE instance-field initializer thunk and install the result on
+/// Evaluate one instance-field initializer thunk and define the result on
 /// `inst`.
-///
-/// Shared by the base-class path (`init_fields`) and the derived-class path
-/// that runs after `super(...)`; the two used to be separate loops, and only the
-/// first canonicalized an array-index key.
 ///
 /// `name_anon` carries 15.7.10's NamedEvaluation: `class C { f = function(){} }`
 /// gives the function the name `f`. It is decided by the compiler from the
 /// syntax, never from the value.
-pub fn init_one_field(
+fn init_one_field(
     inst: &Value,
-    name: &str,
+    key: &FieldKey,
     thunk: &Value,
     name_anon: bool,
 ) -> Result<(), String> {
-    // The thunk is an arrow capturing the class scope; run it with `this`=inst
-    // so `this.other`-referencing initializers work.
     let val = invoke(thunk, Vec::new(), Some(inst.clone()))?;
-    with_host(|h| {
-        if name_anon {
-            let s = h.new_str(name.to_string());
+    if name_anon {
+        with_host(|h| {
+            let text = match key {
+                FieldKey::Public(name) => name.clone(),
+                FieldKey::Private(id) => h.private_text(*id).to_string(),
+            };
+            let s = h.new_str(text);
             h.set_fn_prop(&val, "name", s);
+        });
+    }
+    match key {
+        FieldKey::Public(name) => define_public_field(inst, name, val),
+        FieldKey::Private(id) => with_host(|h| {
+            if h.add_private(inst, *id, PrivateElement::Field(val)) {
+                return Ok(());
+            }
+            Err(type_error(&format!(
+                "Cannot initialize {} twice on the same object",
+                h.private_text(*id)
+            )))
+        }),
+    }
+}
+
+/// `CreateDataPropertyOrThrow(inst, name, val)` for a public field. An ordinary
+/// object with no attributes, accessors or integrity level of its own takes the
+/// value directly; anything else goes through `[[DefineOwnProperty]]`.
+fn define_public_field(inst: &Value, name: &str, val: Value) -> Result<(), String> {
+    let plain = with_host(|h| {
+        let Value::Obj(i) = inst else { return false };
+        if h.prop_attrs.contains_key(i)
+            || h.non_extensible.contains(i)
+            || h.own_accessor(inst, name).is_some()
+        {
+            return false;
         }
-        if let Some(JsObj::Object(props)) = h.get_mut(inst) {
-            let is_new = !props.contains_key(name);
-            props.insert(name.to_string(), val);
-            if is_new && array_index(name).is_some() {
-                canonicalize_own_keys(props);
+        let Some(JsObj::Object(props)) = h.get_mut(inst) else {
+            return false;
+        };
+        let is_new = !props.contains_key(name);
+        props.insert(name.to_string(), val.clone());
+        if is_new && array_index(name).is_some() {
+            canonicalize_own_keys(props);
+        }
+        true
+    });
+    if plain {
+        return Ok(());
+    }
+    let key = crate::proxy::key_value(name);
+    let desc = with_host(|h| {
+        let attrs = ["writable", "enumerable", "configurable"];
+        let mut desc: IndexMap<String, Value> = IndexMap::new();
+        desc.insert("value".into(), val);
+        desc.extend(attrs.map(|a| (a.to_string(), Value::Bool(true))));
+        h.new_object(desc)
+    });
+    crate::builtins::define_property_pub(inst, key, desc).map(|_| ())
+}
+
+/// The `TypeError` for reaching private name `id` through `recv`, which does
+/// not carry it. A private method or accessor is found by its class's brand, so
+/// V8 names the class; a private field names the member.
+fn private_brand_error(h: &JsHost, recv: &Value, id: PrivateId, writing: bool) -> String {
+    let name = &h.private_names[id as usize];
+    let class = match name.class.as_str() {
+        "" => "anonymous",
+        c => c,
+    };
+    let nullish = h.is_nullish(recv);
+    type_error(&match name.brand {
+        brand::STATIC_METHOD => format!("Receiver must be class {class}"),
+        brand::METHOD if nullish => format!(
+            "Cannot read properties of {} (reading '{}')",
+            h.str_of(recv),
+            name.class
+        ),
+        brand::METHOD => format!("Receiver must be an instance of class {class}"),
+        _ => {
+            let (verb, prep, doing) = if writing {
+                ("write", "to", "set")
+            } else {
+                ("read", "from", "read")
+            };
+            let text = &name.text;
+            if nullish {
+                let gerund = if writing { "setting" } else { "reading" };
+                format!(
+                    "Cannot {doing} properties of {} ({gerund} '{text}')",
+                    h.str_of(recv)
+                )
+            } else {
+                format!("Cannot {verb} private member {text} {prep} an object whose class did not declare it")
+            }
+        }
+    })
+}
+
+/// `PrivateGet` (7.3.31): `recv.#x`.
+pub fn private_get(recv: &Value, id: PrivateId) -> Result<Value, String> {
+    let getter = with_host(|h| match h.private_element(recv, id) {
+        Some(PrivateElement::Field(v) | PrivateElement::Method(v)) => Ok(Err(v.clone())),
+        Some(PrivateElement::Accessor { get: Some(g), .. }) => Ok(Ok(g.clone())),
+        Some(PrivateElement::Accessor { get: None, .. }) => Err(type_error(&format!(
+            "'{}' was defined without a getter",
+            h.private_text(id)
+        ))),
+        None => Err(private_brand_error(h, recv, id, false)),
+    })?;
+    match getter {
+        Ok(getter) => invoke(&getter, Vec::new(), Some(recv.clone())),
+        Err(value) => Ok(value),
+    }
+}
+
+/// `PrivateSet` (7.3.32): `recv.#x = val`.
+pub fn private_set(recv: &Value, id: PrivateId, val: Value) -> Result<(), String> {
+    let setter = with_host(|h| match h.private_element(recv, id) {
+        Some(PrivateElement::Field(_)) => {
+            let Value::Obj(i) = recv else {
+                unreachable!("only an object carries a private element")
+            };
+            h.private_elements
+                .insert((*i, id), PrivateElement::Field(val.clone()));
+            Ok(None)
+        }
+        Some(PrivateElement::Accessor { set: Some(s), .. }) => Ok(Some(s.clone())),
+        Some(PrivateElement::Accessor { set: None, .. }) => Err(type_error(&format!(
+            "'{}' was defined without a setter",
+            h.private_text(id)
+        ))),
+        Some(PrivateElement::Method(_)) => Err(type_error(&format!(
+            "Private method '{}' is not writable",
+            h.private_text(id)
+        ))),
+        None => Err(private_brand_error(h, recv, id, true)),
+    })?;
+    match setter {
+        Some(setter) => invoke(&setter, vec![val], Some(recv.clone())).map(|_| ()),
+        None => Ok(()),
+    }
+}
+
+/// Define a private method, accessor or static field of a class (`DEF_MEMBER`
+/// under a private name). Static ones go on the constructor now; instance ones
+/// wait in the class for [`init_fields`].
+pub fn define_private_member(
+    class_val: &Value,
+    id: PrivateId,
+    kind: i64,
+    is_static: bool,
+    func: Value,
+) {
+    with_host(|h| {
+        if kind != member::STATIC_FIELD {
+            h.set_home_class(&func, class_val, is_static);
+        }
+        let existing = if is_static {
+            h.private_element(class_val, id).cloned()
+        } else {
+            match h.get(class_val) {
+                Some(JsObj::Class(c)) => c
+                    .private_methods
+                    .iter()
+                    .find(|(other, _)| *other == id)
+                    .map(|(_, element)| element.clone()),
+                _ => None,
+            }
+        };
+        // A getter and a setter of one name are a single accessor.
+        let (get, set) = match existing {
+            Some(PrivateElement::Accessor { get, set }) => (get, set),
+            _ => (None, None),
+        };
+        let element = match kind {
+            member::GET => PrivateElement::Accessor {
+                get: Some(func),
+                set,
+            },
+            member::SET => PrivateElement::Accessor {
+                get,
+                set: Some(func),
+            },
+            member::STATIC_FIELD => PrivateElement::Field(func),
+            _ => PrivateElement::Method(func),
+        };
+        match (is_static, class_val) {
+            (true, Value::Obj(i)) => {
+                h.private_elements.insert((*i, id), element);
+            }
+            _ => {
+                if let Some(JsObj::Class(c)) = h.get_mut(class_val) {
+                    c.private_methods.retain(|(other, _)| *other != id);
+                    c.private_methods.push((id, element));
+                }
             }
         }
     });
-    Ok(())
 }
 
 /// Run a parent constructor as part of `super(...)`: dispatch on the parent's
@@ -10235,18 +10432,7 @@ pub fn build_class(name: &str, parent: Value, ctor: Value, source_def: Option<us
         };
         let proto = h.new_object(IndexMap::new());
         h.set_proto(&proto, parent_proto);
-        let ctor_opt = if matches!(ctor, Value::Undef) {
-            None
-        } else {
-            Some(ctor.clone())
-        };
-        // Give the constructor closure its home class (for `super.method()`), and
-        // record its `.name`.
-        if let Some(cf) = &ctor_opt {
-            if let Some(JsObj::Func(f)) = h.get_mut(cf) {
-                f.home_class = Some(name.to_string());
-            }
-        }
+        let ctor_opt = (!matches!(ctor, Value::Undef)).then(|| ctor.clone());
         let cval = ClassVal {
             name: name.to_string(),
             ctor: ctor_opt,
@@ -10254,10 +10440,14 @@ pub fn build_class(name: &str, parent: Value, ctor: Value, source_def: Option<us
             proto: proto.clone(),
             statics: IndexMap::new(),
             fields: Vec::new(),
+            private_methods: Vec::new(),
             source_def,
         };
         let class_val = h.alloc(JsObj::Class(cval));
-        h.class_registry.insert(name.to_string(), class_val.clone());
+        // Give the constructor closure its home class (for `super`).
+        if let Some(JsObj::Func(f)) = h.get_mut(&ctor) {
+            f.home_class = Some(class_val.clone());
+        }
         // Link prototype → class (for instance display + `constructor`), and give
         // the class its own `prototype` fn-prop so `C.prototype` reads work.
         h.tag_proto_class(&proto, class_val.clone());
@@ -10275,24 +10465,9 @@ pub fn build_class(name: &str, parent: Value, ctor: Value, source_def: Option<us
 /// `member::*` tag; `is_static` targets the constructor side.
 pub fn define_member(class_val: &Value, name: &str, kind: i64, is_static: bool, func: Value) {
     with_host(|h| {
-        let cname = match h.get(class_val) {
-            Some(JsObj::Class(c)) => c.name.clone(),
-            _ => String::new(),
-        };
-        // A private method/accessor: remember which class declared it, so a
-        // brand-check failure can name the class the way node does. A static
-        // FIELD is data, not a method, so it keeps the field wording.
-        if name.starts_with('#') && kind != member::STATIC_FIELD {
-            h.note_private_method(name);
-        }
-        // Give the method its home class for `super.x()`, and record whether it
-        // is static — `super` resolves against a different object either way. A
-        // function held by a static FIELD is only a value there.
+        // A function held by a static FIELD is only a value there.
         if kind != member::STATIC_FIELD {
-            if let Some(JsObj::Func(f)) = h.get_mut(&func) {
-                f.home_class = Some(cname);
-                f.home_static = is_static;
-            }
+            h.set_home_class(&func, class_val, is_static);
         }
         // Static members live on the constructor (fn-props / static accessors);
         // instance members on the prototype.
@@ -10316,9 +10491,7 @@ pub fn define_member(class_val: &Value, name: &str, kind: i64, is_static: bool, 
                     }
                     h.remove_accessor(class_val, name);
                     h.set_fn_prop(class_val, name, func);
-                    if !name.starts_with('#') {
-                        h.set_prop_attrs(class_val, name, PropAttrs::default());
-                    }
+                    h.set_prop_attrs(class_val, name, PropAttrs::default());
                     return;
                 }
                 if is_static {
@@ -10339,10 +10512,12 @@ pub fn define_member(class_val: &Value, name: &str, kind: i64, is_static: bool, 
 }
 
 /// Register an instance-field initializer thunk on a class (`DEF_FIELD`).
-pub fn define_field(class_val: &Value, name: &str, thunk: Value, name_anon: bool) {
+pub fn define_field(class_val: &Value, key: FieldKey, thunk: Value, name_anon: bool) {
     with_host(|h| {
+        // `super.x` in an initializer resolves as in an instance method.
+        h.set_home_class(&thunk, class_val, false);
         if let Some(JsObj::Class(c)) = h.get_mut(class_val) {
-            c.fields.push((name.to_string(), thunk, name_anon));
+            c.fields.push((key, thunk, name_anon));
         }
     });
 }
@@ -10714,16 +10889,12 @@ fn make_generator(
     strict: bool,
     owner: Option<String>,
 ) -> Value {
-    let home = fv
-        .home_class
-        .as_ref()
-        .and_then(|n| with_host(|h| h.class_registry.get(n).cloned()));
     let frame = Frame {
         base_env: env.clone(),
         env,
         this_obj: this_val,
         new_target: None,
-        home_class: home,
+        home_class: fv.home_class.clone(),
         home_static: fv.home_static,
         home_object: fv.home_object.clone(),
         strict,

@@ -1,0 +1,15 @@
+Uint8Array(2) [ 0, 0, foo: 'x', Symbol(s): 2 ] [ '0', '1', 'foo' ] [ '0', '1', 'foo', 'h' ] [ '0', '1', 'foo', 'h', Symbol(s) ] {"0":0,"1":0,"foo":"x"} 2 { '0': 0, '1': 0, foo: 'x', Symbol(s): 2 }
+undefined [ '0', '1' ] false
+<Buffer 61 62, foo: 'x', Symbol(s): 2> [ '0', '1', 'foo' ] [ '0', '1', 'foo', 'h' ] [ '0', '1', 'foo', 'h', Symbol(s) ] {"type":"Buffer","data":[97,98]} 2 { '0': 97, '1': 98, foo: 'x', Symbol(s): 2 }
+undefined [ '0', '1' ] false
+Float64Array(0) [ foo: 'x', Symbol(s): 2 ] [ 'foo' ] [ 'foo', 'h' ] [ 'foo', 'h', Symbol(s) ] {"foo":"x"} 0 { foo: 'x', Symbol(s): 2 }
+undefined [] false
+0
+z
+Cannot set property length of [object Object] which has only a getter
+Cannot set property buffer of [object Object] which has only a getter
+Cannot set property length of [object Object] which has only a getter
+Cannot set property byteLength of #<DataView> which has only a getter
+Cannot set property byteLength of #<ArrayBuffer> which has only a getter
+Cannot set property size of #<Map> which has only a getter
+Cannot set property size of #<Set> which has only a getter

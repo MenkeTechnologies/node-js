@@ -531,3 +531,8 @@ impl From<StmtKind> for Stmt {
         }
     }
 }
+
+/// Whether an identifier token spells a private name (`#x`).
+pub fn is_private(name: &str) -> bool {
+    name.starts_with('#')
+}
