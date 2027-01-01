@@ -1,0 +1,48 @@
+D/a
+undefined
+EEXIST EEXIST: file already exists, mkdir 'D/a'
+EISDIR EISDIR: illegal operation on a directory, read
+ERR_INVALID_ARG_VALUE The argument 'encoding' is invalid encoding. Received 'bogus'
+ERR_INVALID_ARG_VALUE The argument 'encoding' is invalid encoding. Received 'zz'
+ERR_INVALID_ARG_TYPE The "path" argument must be of type string or an instance of Buffer or URL. Received an instance of Object
+ERR_INVALID_ARG_TYPE The "path" argument must be of type string or an instance of Buffer or URL. Received undefined
+ERR_INVALID_ARG_TYPE The "data" argument must be of type string or an instance of Buffer, TypedArray, or DataView. Received an instance of Object
+ERR_INVALID_ARG_TYPE The "data" argument must be of type string or an instance of Buffer, TypedArray, or DataView. Received undefined
+ERR_INVALID_ARG_TYPE The "data" argument must be of type string or an instance of Buffer, TypedArray, or DataView. Received type number (5)
+undefined
+hÃ©
+aMOp
+3
+ERR_FS_EISDIR Path is a directory: rm returned EISDIR (is a directory) D/a
+ENOENT ENOENT: no such file or directory, lstat 'D/nope'
+undefined
+ENOTEMPTY ENOTEMPTY: directory not empty, rmdir 'D/a'
+undefined
+false
+ENOENT ENOENT: no such file or directory, access 'D/zz'
+ENOTDIR ENOTDIR: not a directory, scandir 'D/f'
+undefined
+hé!
+ERR_INVALID_ARG_VALUE The argument 'path' must be a string, Uint8Array, or URL without null bytes. Received 'D/f\x00x'
+ERR_INVALID_ARG_VALUE The argument 'flags' is invalid. Received 'zz'
+ERR_INVALID_ARG_TYPE The "fd" argument must be of type number. Received type string ('a')
+ERR_OUT_OF_RANGE The value of "fd" is out of range. It must be >= 0 && <= 2147483647. Received -1
+undefined
+D/f
+true
+undefined
+undefined
+undefined
+[ 'g', 'h' ]
+[ [ 'g', true ], [ 'h', true ] ]
+undefined
+<Buffer 68>
+[ 'g', 'h', 'm', 'm/n', 'm/n/o' ]
+undefined
+ERR_FS_EISDIR Recursive option not enabled, cannot copy a directory: D/m/
+true
+undefined
+600
+3ell
+undefined
+2000

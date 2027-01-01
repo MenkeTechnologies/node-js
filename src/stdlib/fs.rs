@@ -202,6 +202,19 @@ fn close_fd(fd: i32) -> bool {
 
 // ── dispatch ─────────────────────────────────────────────────────────────────
 
+/// Path functions that check for a missing callback before anything else.
+const CALLBACK_FIRST: &[&str] = &[
+    "readFile",
+    "writeFile",
+    "appendFile",
+    "readdir",
+    "mkdir",
+    "rmdir",
+    "unlink",
+    "stat",
+    "lstat",
+];
+
 pub fn call(method: &str, args: &[Value]) -> Option<Result<Value, String>> {
     let op = method.strip_suffix("Sync").unwrap_or(method);
     // `existsSync` reports an unusable path as absent rather than throwing.
@@ -220,6 +233,20 @@ pub fn call(method: &str, args: &[Value]) -> Option<Result<Value, String>> {
                 _ => exists_async(&[Value::Undef, args.get(1).cloned().unwrap_or(Value::Undef)]),
             });
         }
+    }
+    if method == op && CALLBACK_FIRST.contains(&op) && !args.iter().any(is_fn) {
+        let cb = match op {
+            "readFile" => args.get(2).or(args.get(1)),
+            "writeFile" | "appendFile" => args.get(3).or(args.get(2)),
+            "unlink" => args.get(1),
+            _ => args.get(2),
+        };
+        return Some(Err(crate::host::invalid_arg_type(
+            "cb",
+            "argument",
+            "function",
+            cb.unwrap_or(&Value::Undef),
+        )));
     }
     let normalized = match validated_paths(op, args) {
         Ok(Some(a)) => a,
@@ -516,14 +543,20 @@ fn exists_async(args: &[Value]) -> Result<Value, String> {
 
 fn mkdir_impl(args: &[Value]) -> Result<Value, String> {
     let path = arg_str(args, 0);
-    let recursive = opt_flag(args, "recursive");
-    let r = if recursive {
-        std::fs::create_dir_all(&path)
-    } else {
-        std::fs::create_dir(&path)
-    };
-    match r {
-        Ok(_) => Ok(Value::Undef),
+    if !opt_flag(args, "recursive") {
+        return match std::fs::create_dir(&path) {
+            Ok(_) => Ok(Value::Undef),
+            Err(e) => Err(err_str("mkdir", &path, &e)),
+        };
+    }
+    // A recursive call answers the first directory it had to make.
+    let first = Path::new(&path)
+        .ancestors()
+        .take_while(|p| !p.as_os_str().is_empty() && p.symlink_metadata().is_err())
+        .last()
+        .map(|p| p.to_string_lossy().into_owned());
+    match std::fs::create_dir_all(&path) {
+        Ok(_) => Ok(first.map_or(Value::Undef, |p| with_host(|h| h.new_str(p)))),
         Err(e) => Err(err_str("mkdir", &path, &e)),
     }
 }
@@ -531,19 +564,29 @@ fn mkdir_impl(args: &[Value]) -> Result<Value, String> {
 fn rm_impl(op: &str, args: &[Value]) -> Result<Value, String> {
     let path = arg_str(args, 0);
     let p = Path::new(&path);
-    let force = opt_flag(args, "force");
-    let r = if p.is_dir() {
-        if opt_flag(args, "recursive") {
-            std::fs::remove_dir_all(p)
-        } else {
-            std::fs::remove_dir(p)
-        }
-    } else {
-        std::fs::remove_file(p)
+    let r = match op.strip_suffix("Sync").unwrap_or(op) {
+        "unlink" => std::fs::remove_file(p),
+        "rmdir" => std::fs::remove_dir(p),
+        // `rm` looks at the entry itself first: a link is never followed, and a
+        // directory, empty or not, takes `recursive`.
+        _ => match p.symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && opt_flag(args, "force") => {
+                return Ok(Value::Undef)
+            }
+            Err(e) => return Err(err_str("lstat", &path, &e)),
+            Ok(m) if !m.is_dir() => std::fs::remove_file(p),
+            Ok(_) if opt_flag(args, "recursive") => std::fs::remove_dir_all(p),
+            Ok(_) => {
+                return Err(crate::host::coded_error(
+                    "Error",
+                    "ERR_FS_EISDIR",
+                    &format!("Path is a directory: rm returned EISDIR (is a directory) {path}"),
+                ))
+            }
+        },
     };
     match r {
         Ok(_) => Ok(Value::Undef),
-        Err(e) if force && e.kind() == std::io::ErrorKind::NotFound => Ok(Value::Undef),
         Err(e) => Err(err_str(op, &path, &e)),
     }
 }
@@ -702,6 +745,16 @@ fn cp_impl(args: &[Value]) -> Result<Value, String> {
     let src = arg_str(args, 0);
     let dest = arg_str(args, 1);
     let recursive = opt_flag(args, "recursive");
+    if !recursive && Path::new(&src).is_dir() {
+        return Err(crate::host::coded_error(
+            "Error",
+            "ERR_FS_EISDIR",
+            &format!(
+                "Recursive option not enabled, cannot copy a directory: {}/",
+                src.trim_end_matches('/')
+            ),
+        ));
+    }
     let r = if recursive {
         cp_recursive(Path::new(&src), Path::new(&dest))
     } else {
@@ -875,6 +928,33 @@ fn validate_call(op: &str, args: &[Value]) -> Result<(), String> {
         _ => Value::Undef,
     };
     match op {
+        "readFile" => {
+            if validate_options(&arg(1))?.as_deref() == Some("buffer") {
+                return Err(crate::host::coded_error(
+                    "TypeError",
+                    "ERR_UNKNOWN_ENCODING",
+                    "Unknown encoding: buffer",
+                ));
+            }
+        }
+        "readdir" | "readlink" | "realpath" | "mkdtemp" => {
+            validate_options(&arg(1))?;
+        }
+        "writeFile" | "appendFile" => {
+            validate_options(&arg(2))?;
+            let data = arg(1);
+            let is_string = with_host(|h| h.as_str(&data).is_some());
+            if !is_string && super::buffer::view_bytes(&data).is_none() {
+                return Err(crate::host::coded_error(
+                    "TypeError",
+                    "ERR_INVALID_ARG_TYPE",
+                    &format!(
+                        "The \"data\" argument must be of type string or an instance of Buffer, TypedArray, or DataView. Received {}",
+                        super::received_desc(&data)
+                    ),
+                ));
+            }
+        }
         "open" => {
             string_to_flags(&arg(1))?;
             parse_file_mode(&arg(2), "mode", Some(0o666))?;
@@ -1012,6 +1092,42 @@ fn is_uint8_array(v: &Value) -> bool {
         Some("Buffer") => true,
         Some("TypedArray") => super::typedarray::kind_of(v) == "Uint8Array",
         _ => false,
+    }
+}
+
+/// `getOptions` (`lib/internal/fs/utils.js`): the encoding in an
+/// encoding-or-options argument, which must be one node knows or `'buffer'`.
+fn validate_options(v: &Value) -> Result<Option<String>, String> {
+    if with_host(|h| h.is_nullish(v)) {
+        return Ok(None);
+    }
+    let encoding = match with_host(|h| h.type_of(v)) {
+        "string" => v.clone(),
+        "object" => crate::builtins::get_property(v, "encoding")?,
+        _ => {
+            return Err(crate::host::coded_error(
+                "TypeError",
+                "ERR_INVALID_ARG_TYPE",
+                &format!(
+                    "The \"options\" argument must be one of type string or object. Received {}",
+                    super::received_desc(v)
+                ),
+            ))
+        }
+    };
+    if !with_host(|h| h.truthy(&encoding)) {
+        return Ok(None);
+    }
+    match with_host(|h| h.as_str(&encoding)) {
+        Some(name) if name == "buffer" || super::buffer::is_encoding(&name) => Ok(Some(name)),
+        _ => Err(crate::host::coded_error(
+            "TypeError",
+            "ERR_INVALID_ARG_VALUE",
+            &format!(
+                "The argument 'encoding' is invalid encoding. Received {}",
+                with_host(|h| h.inspect(&encoding))
+            ),
+        )),
     }
 }
 

@@ -435,6 +435,25 @@ pub fn blob_call(recv: &Value, method: &str, args: &[Value]) -> Result<Value, St
     }
 }
 
+/// Whether node knows `name` as a byte encoding, in any letter case.
+pub fn is_encoding(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "utf8"
+            | "utf-8"
+            | "ucs2"
+            | "ucs-2"
+            | "utf16le"
+            | "utf-16le"
+            | "latin1"
+            | "binary"
+            | "base64"
+            | "base64url"
+            | "hex"
+            | "ascii"
+    )
+}
+
 /// A Buffer that is a WINDOW onto an existing `ArrayBuffer`'s store, sharing
 /// its bytes rather than copying them.
 pub fn share_array_buffer(ab: &Value, off: usize, len: usize) -> Value {
@@ -797,21 +816,7 @@ pub fn static_call(method: &str, args: &[Value]) -> Option<Result<Value, String>
         // `Buffer.isEncoding(enc)` — case-insensitive over the encodings Node
         // accepts. Measured: `UTF8`, `UTF-8`, `ASCII` and `Hex` are all true;
         // `utf7`, `utf-16be`, `none` and `''` are all false.
-        "isEncoding" => Ok(Value::Bool(matches!(
-            super::arg_str(args, 0).to_ascii_lowercase().as_str(),
-            "utf8"
-                | "utf-8"
-                | "ucs2"
-                | "ucs-2"
-                | "utf16le"
-                | "utf-16le"
-                | "latin1"
-                | "binary"
-                | "base64"
-                | "base64url"
-                | "hex"
-                | "ascii"
-        ))),
+        "isEncoding" => Ok(Value::Bool(is_encoding(&super::arg_str(args, 0)))),
         // Static `Buffer.compare(a, b)` — the sort comparator form.
         "compare" => {
             let a = match uint8_arg(args.first(), "buf1") {

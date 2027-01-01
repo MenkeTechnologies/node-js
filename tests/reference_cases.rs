@@ -30,6 +30,7 @@ macro_rules! cases {
 }
 
 cases! {
+    fs_arguments
     class_private_names
     byte_view_own_properties
     class_super_home
